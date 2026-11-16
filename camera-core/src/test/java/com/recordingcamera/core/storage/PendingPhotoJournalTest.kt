@@ -78,6 +78,25 @@ class PendingPhotoJournalTest {
     }
 
     @Test
+    fun `destination and save attempts survive a reopen`() {
+        val file = File(folder.newFolder(), "pending.tsv")
+        val destination = com.recordingcamera.core.MediaDestination.Gallery("Pictures/Test")
+        PendingPhotoJournal(file).record(
+            entry("a").copy(
+                stage = PendingPhotoJournal.Stage.SAVING,
+                destination = destination,
+                attempts = 2,
+            ),
+        )
+
+        val restored = PendingPhotoJournal(file).load().single()
+
+        assertEquals(destination, restored.destination)
+        assertEquals(2, restored.attempts)
+        assertEquals(PendingPhotoJournal.Stage.SAVING, restored.stage)
+    }
+
+    @Test
     fun `clear empties the journal`() {
         val journal = newJournal()
         journal.record(entry("a"))

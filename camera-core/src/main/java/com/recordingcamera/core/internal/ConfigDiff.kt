@@ -1,14 +1,9 @@
 package com.recordingcamera.core.internal
 
 import com.recordingcamera.core.CameraCoreConfig
+import com.recordingcamera.core.ExtensionPreference
 
-/**
- * Decides whether a configuration change can be applied to the live session or needs a rebind.
- *
- * `open()` costs a hundred milliseconds and a visible preview blink, so a host that only changes the
- * flash mode or the destination folder must not pay for it. Everything that the CameraX use cases
- * resolve at build time (lens, extension, quality buckets, bind set, budgets) does need one.
- */
+/** Decides which changes are bound into CameraX use cases instead of read for each operation. */
 internal object ConfigDiff {
 
     fun requiresRebind(old: CameraCoreConfig, new: CameraCoreConfig): Boolean =
@@ -20,18 +15,15 @@ internal object ConfigDiff {
             old.photo.aspectRatio != new.photo.aspectRatio ||
             old.photo.preferHardwareJpeg != new.photo.preferHardwareJpeg ||
             old.photo.jpegQualityOverride != new.photo.jpegQualityOverride ||
+            (old.photo.flashMode != new.photo.flashMode && old.extension == ExtensionPreference.OFF) ||
             old.photo.maxPendingCaptures != new.photo.maxPendingCaptures ||
             old.photo.maxPendingBytes != new.photo.maxPendingBytes ||
             old.video.quality != new.video.quality ||
             old.video.aspectRatio != new.video.aspectRatio ||
+            old.video.bitRate != new.video.bitRate ||
             old.video.stabilization != new.video.stabilization ||
             old.video.frameRate != new.video.frameRate
 
-    /**
-     * Changes that are safe to apply on a live session: flash mode, mirror flag, destination, JPEG
-     * override, bit rate, audio and the auto-stop limits are all read per capture or per recording,
-     * so no use case has to be rebuilt. The in-flight budgets do need a rebind because the
-     * controller owns one budget instance for its whole life.
-     */
+    /** Destination, mirroring, rotation, audio and recording limits are read for each operation. */
     fun liveApplicable(old: CameraCoreConfig, new: CameraCoreConfig): Boolean = !requiresRebind(old, new)
 }

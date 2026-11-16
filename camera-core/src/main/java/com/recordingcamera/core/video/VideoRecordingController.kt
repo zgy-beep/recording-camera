@@ -1,297 +1,514 @@
 package com.recordingcamera.core.video
 
-import android.content.Context
-import android.os.Build
-import androidx.camera.video.FileDescriptorOutputOptions
-import androidx.camera.video.FileOutputOptions
-import androidx.camera.video.MediaStoreOutputOptions
-import androidx.camera.video.OutputOptions
-import androidx.camera.video.PendingRecording
-import androidx.camera.video.Recorder
-import androidx.camera.video.Recording
-import androidx.camera.video.VideoCapture
+import android.Manifest
+import android.net.Uri
 import androidx.camera.video.VideoRecordEvent
 import com.recordingcamera.core.AutoStopReason
 import com.recordingcamera.core.CameraCoreEvent
 import com.recordingcamera.core.CameraError
-import com.recordingcamera.core.RotationSource
+import com.recordingcamera.core.MediaDestination
 import com.recordingcamera.core.SavedVideo
 import com.recordingcamera.core.VideoConfig
 import com.recordingcamera.core.VideoState
 import com.recordingcamera.core.internal.CoreStateSink
+import com.recordingcamera.core.storage.QuarantinedVideoLocation
 import com.recordingcamera.core.util.MediaNaming
+import java.io.IOException
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
-/**
- * Owns the recording state machine: preparing → recording ⇄ paused → finalising → idle.
- *
- * The controller is written defensively around the finaliser because that is where camera apps
- * usually break: a `Finalize` event can arrive after a longer delay than the user expects, may carry
- * an error even though recording looked healthy, and is the only place where the final URI and the
- * recorded size are known. Every path through [reset] is therefore guaranteed to clear the state.
- */
+/** Owns one recording generation at a time and every path that releases its output. */
 internal class VideoRecordingController(
-    private val context: Context,
     private val scope: CoroutineScope,
     private val mainExecutor: Executor,
     private val stateSink: CoreStateSink,
     private val configProvider: () -> VideoConfig,
-    private val videoCaptureProvider: () -> VideoCapture<Recorder>?,
+    private val videoGatewayProvider: () -> VideoRecordingGateway?,
     private val decisionProvider: () -> VideoStabilizationPolicy.Decision,
-    @Suppress("unused") private val rotationSource: RotationSource,
+    private val outputAllocator: (MediaDestination, String) -> AllocatedVideoOutput,
+    private val outputValidator: (AllocatedVideoOutput, Uri?) -> Boolean,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val allocationExecutor: Executor? = null,
+    private val finalizerTimeoutMillis: Long = FINALIZER_TIMEOUT_MILLIS,
+    private val allocationTimeoutMillis: Long = ALLOCATION_TIMEOUT_MILLIS,
+    private val quarantineRecorder: (QuarantinedVideoLocation, MediaDestination) -> Unit = { _, _ -> },
 ) {
+    private data class ActiveRecording(
+        val generation: Long,
+        val destination: MediaDestination,
+        val displayName: String,
+        val allocation: CompletableDeferred<Result<AllocatedVideoOutput>> = CompletableDeferred(),
+        val allocationHandled: AtomicBoolean = AtomicBoolean(),
+        var handle: VideoRecordingHandle? = null,
+        var output: AllocatedVideoOutput? = null,
+        val completion: CompletableDeferred<Unit> = CompletableDeferred(),
+        var stopRequested: Boolean = false,
+        var finishStarted: Boolean = false,
+        var finishJob: Job? = null,
+        var autoStop: AutoStopReason? = null,
+    )
+
+    private data class OutputResult(
+        val saved: SavedVideo? = null,
+        val error: CameraError? = null,
+        val autoStop: AutoStopReason? = null,
+    )
 
     private val lock = Any()
-    private var recording: Recording? = null
-    private var output: AllocatedVideoOutput? = null
+    private val ioExecutor = allocationExecutor ?: ioDispatcher.asExecutor()
+    private var active: ActiveRecording? = null
+    private var nextGeneration = 0L
     private var finalizerWatchdog: Job? = null
-    private var autoStop: AutoStopReason? = null
-    private var reportedDurationMillis = 0L
-    private var reportedBytes = 0L
+    private var closed = false
 
-    val isActive: Boolean get() = synchronized(lock) { recording != null }
+    val isActive: Boolean get() = synchronized(lock) { active != null }
 
+    /** Accepts a request; CameraX Start and asynchronous preparation failures arrive via state/events. */
     fun start(): Result<Unit> {
-        synchronized(lock) {
-            if (recording != null) {
-                return Result.failure(CameraError.InvalidState("a recording is already in progress"))
-            }
-        }
-        val capture = videoCaptureProvider()
+        val gateway = videoGatewayProvider()
             ?: return Result.failure(CameraError.NotReady("video use case is not bound"))
         val config = configProvider()
         val decision = decisionProvider()
         if (decision.unsatisfied) {
             return Result.failure(CameraError.Unsupported("video stabilisation is requested but not reported by this device"))
         }
-
-        val timestamp = System.currentTimeMillis()
-        val displayName = MediaNaming.videoName(timestamp)
-        val allocated = try {
-            VideoOutputFactory.allocate(context, config.destination, displayName)
-        } catch (error: Throwable) {
-            return Result.failure(CameraError.StorageFailed(displayName, error))
-        }
-
-        val prepared = prepare(capture.output, allocated.options)
-            ?: run {
-                allocated.finalize(false, null)
-                return Result.failure(
-                    CameraError.Unsupported(
-                        "unsupported video output options: ${allocated.options.javaClass.simpleName}",
-                    ),
-                )
+        val current = synchronized(lock) {
+            if (closed) return Result.failure(CameraError.SessionClosed())
+            if (active != null) {
+                return Result.failure(CameraError.InvalidState("a recording is already in progress"))
             }
-        var pending = prepared
-        if (config.audioEnabled) {
-            pending = try {
-                pending.withAudioEnabled()
-            } catch (error: SecurityException) {
-                // No microphone permission: record silently rather than failing the whole take.
-                pending
-            } catch (error: IllegalStateException) {
-                // Devices that report audio support but refuse to enable it (or an audio track that
-                // could not be created) throw here; a silent take beats a dead shutter.
-                pending
-            }
+            ActiveRecording(
+                generation = ++nextGeneration,
+                destination = config.destination,
+                displayName = MediaNaming.videoName(System.currentTimeMillis()),
+            ).also { active = it }
         }
-
         stateSink.update { it.copy(video = VideoState.Preparing) }
-        reportedDurationMillis = 0L
-        reportedBytes = 0L
-        autoStop = null
-
-        val started = try {
-            pending.start(mainExecutor) { event -> onEvent(event) }
-        } catch (error: Throwable) {
-            allocated.finalize(false, null)
-            stateSink.update { it.copy(video = VideoState.Idle) }
-            return Result.failure(CameraError.RecordingFailed(error))
-        }
-
-        synchronized(lock) {
-            recording = started
-            output = allocated
-        }
+        allocate(current, gateway, config)
         return Result.success(Unit)
     }
 
-    /**
-     * `Recorder.prepareRecording` is overloaded per output-options type, so the allocation has to be
-     * narrowed here instead of being passed as the abstract [OutputOptions].
-     */
-    private fun prepare(recorder: Recorder, options: OutputOptions): PendingRecording? = when {
-        options is MediaStoreOutputOptions -> recorder.prepareRecording(context, options)
-        // FileDescriptorOutputOptions is API 26+: SAF recording is unavailable below that.
-        options is FileDescriptorOutputOptions && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ->
-            recorder.prepareRecording(context, options)
-        // MediaStoreOutputOptions is a FileOutputOptions subclass and is matched above, so this
-        // branch only sees plain file destinations.
-        options is FileOutputOptions -> recorder.prepareRecording(context, options)
-        else -> null
+    private fun allocate(current: ActiveRecording, gateway: VideoRecordingGateway, config: VideoConfig) {
+        try {
+            ioExecutor.execute {
+                val result = try {
+                    Result.success(outputAllocator(current.destination, current.displayName))
+                } catch (error: Throwable) {
+                    Result.failure(error)
+                }
+                mainExecutor.execute { deliverAllocation(current, result) }
+            }
+        } catch (error: Throwable) {
+            finish(current, event = null, forcedError = storageError(current.displayName, error), notify = true)
+            return
+        }
+        scope.launch { prepare(current, gateway, config) }
+    }
+
+    private fun deliverAllocation(current: ActiveRecording, result: Result<AllocatedVideoOutput>) {
+        if (!current.allocationHandled.compareAndSet(false, true) ||
+            closed || synchronized(lock) { active !== current }
+        ) {
+            result.getOrNull()?.let { discardAllocatedOutput(it, current.destination) }
+            return
+        }
+        current.allocation.complete(result)
+    }
+
+    private suspend fun prepare(current: ActiveRecording, gateway: VideoRecordingGateway, config: VideoConfig) {
+        val result = withTimeoutOrNull(allocationTimeoutMillis) { current.allocation.await() }
+        if (result == null) {
+            if (current.allocationHandled.compareAndSet(false, true)) {
+                finish(
+                    current,
+                    event = null,
+                    forcedError = CameraError.Timeout("allocate video output", allocationTimeoutMillis),
+                    notify = true,
+                )
+            }
+            return
+        }
+        val allocated = result.getOrElse { error ->
+            finish(current, event = null, forcedError = storageError(current.displayName, error), notify = true)
+            return
+        }
+        if (closed || synchronized(lock) { active !== current }) {
+            discardAllocatedOutput(allocated, current.destination)
+            return
+        }
+        current.output = allocated
+        val handle = try {
+            gateway.start(allocated.options, config.audioEnabled, mainExecutor) { event ->
+                onEvent(current.generation, event)
+            }
+        } catch (error: Throwable) {
+            finish(current, event = null, forcedError = startError(error), notify = true)
+            return
+        }
+        current.handle = handle
+        if (current.stopRequested) requestStop(current)
+    }
+
+    private fun discardAllocatedOutput(output: AllocatedVideoOutput, destination: MediaDestination) {
+        try {
+            ioExecutor.execute {
+                try {
+                    output.finalize(false, null)
+                } catch (error: Throwable) {
+                    try {
+                        quarantine(output, destination, null)
+                    } catch (cleanupError: Throwable) {
+                        error.addSuppressed(cleanupError)
+                    }
+                }
+            }
+        } catch (error: Throwable) {
+            val location = QuarantinedVideoLocation(output.displayName, output.expectedUri, null)
+            runCatching { quarantineRecorder(location, destination) }
+        }
     }
 
     fun stop() {
-        val active = synchronized(lock) { recording }
-        if (active == null) {
-            // Nothing to stop; make sure a dangling Preparing state cannot stick.
-            stateSink.update { current -> if (current.video is VideoState.Preparing) current.copy(video = VideoState.Idle) else current }
+        val current = synchronized(lock) { active }
+        if (current == null) {
+            stateSink.update { state ->
+                if (state.video is VideoState.Preparing) state.copy(video = VideoState.Idle) else state
+            }
             return
         }
-        stateSink.update { it.copy(video = currentVideo(it) ?: VideoState.Idle) }
-        runCatching { active.stop() }
-        armFinalizerWatchdog()
+        requestStop(current)
     }
 
     fun pause(): Boolean {
-        val active = synchronized(lock) { recording } ?: return false
-        return runCatching { active.pause() }.isSuccess
+        val current = synchronized(lock) {
+            active?.takeUnless { it.stopRequested || it.finishStarted || it.handle == null }
+        } ?: return false
+        return runCatching { current.handle?.pause() }.isSuccess
     }
 
     fun resume(): Boolean {
-        val active = synchronized(lock) { recording } ?: return false
-        return runCatching { active.resume() }.isSuccess
+        val current = synchronized(lock) {
+            active?.takeUnless { it.stopRequested || it.finishStarted || it.handle == null }
+        } ?: return false
+        return runCatching { current.handle?.resume() }.isSuccess
     }
 
-    /** Called when the whole camera session is being torn down. */
-    fun close() {
-        finalizerWatchdog?.cancel()
-        val active = synchronized(lock) { recording }
-        runCatching { active?.close() }
-        synchronized(lock) {
-            recording = null
-            output = null
+    /** Non-blocking: late CameraX events are invalidated and output cleanup continues asynchronously. */
+    fun close(): Job? {
+        val current = synchronized(lock) {
+            closed = true
+            active
         }
-    }
-
-    private fun onEvent(event: VideoRecordEvent) {
-        when (event) {
-            is VideoRecordEvent.Start -> {
-                stateSink.update {
-                    it.copy(video = VideoState.Recording(elapsedMillis = 0L, bytesRecorded = 0L, paused = false))
-                }
-            }
-
-            is VideoRecordEvent.Status -> onStatus(event)
-            is VideoRecordEvent.Pause -> withdrawElapsed()
-            is VideoRecordEvent.Resume -> recordResumed()
-            is VideoRecordEvent.Finalize -> onFinalize(event)
-        }
-    }
-
-    private fun onStatus(event: VideoRecordEvent.Status) {
-        val stats = event.recordingStats
-        reportedDurationMillis = stats.recordedDurationNanos / 1_000_000L
-        reportedBytes = stats.numBytesRecorded
-        val config = configProvider()
-        val durationLimit = config.maxDurationMillis
-        val sizeLimit = config.maxFileBytes
-
-        val hitDuration = durationLimit != null && durationLimit > 0 && reportedDurationMillis >= durationLimit
-        val hitSize = sizeLimit != null && sizeLimit > 0 && reportedBytes >= sizeLimit
-
-        stateSink.update { current ->
-            val video = current.video
-            if (video is VideoState.Recording) {
-                current.copy(video = video.copy(elapsedMillis = reportedDurationMillis, bytesRecorded = reportedBytes))
-            } else {
-                current
-            }
-        }
-
-        if ((hitDuration || hitSize) && isActive) {
-            autoStop = if (hitDuration) AutoStopReason.MAX_DURATION else AutoStopReason.MAX_FILE_SIZE
-            stop()
-        }
-    }
-
-    /** Pausing keeps the elapsed counter frozen, matching what the recorder reports on resume. */
-    private fun withdrawElapsed() {
-        stateSink.update { current ->
-            val video = current.video
-            if (video is VideoState.Recording) current.copy(video = video.copy(paused = true)) else current
-        }
-    }
-
-    private fun recordResumed() {
-        stateSink.update { current ->
-            val video = current.video
-            if (video is VideoState.Recording) current.copy(video = video.copy(paused = false)) else current
-        }
-    }
-
-    private fun onFinalize(event: VideoRecordEvent.Finalize) {
         finalizerWatchdog?.cancel()
         finalizerWatchdog = null
-
-        val allocated = synchronized(lock) {
-            recording = null
-            output.also { output = null }
+        if (current == null) {
+            stateSink.update { state ->
+                if (state.video is VideoState.Preparing) state.copy(video = VideoState.Idle) else state
+            }
+            return null
         }
-        val failed = event.hasError()
-        val resolvedUri = runCatching { event.outputResults.outputUri }.getOrNull()
-        allocated?.finalize(!failed, resolvedUri)
-
-        val durationMillis = event.recordingStats.recordedDurationNanos / 1_000_000L
-        val bytes = event.recordingStats.numBytesRecorded
-
-        stateSink.update { it.copy(video = VideoState.Idle) }
-
-        if (failed) {
-            val cause = event.cause
-            stateSink.emit(CameraCoreEvent.VideoFailed(CameraError.RecordingFailed(cause)))
-            return
-        }
-
-        val stopped = autoStop
-        autoStop = null
-        val finalUri = allocated?.expectedUri ?: resolvedUri
-        if (finalUri == null) {
-            stateSink.emit(
-                CameraCoreEvent.VideoFailed(
-                    CameraError.StorageFailed(allocated?.displayName, null),
-                ),
-            )
-            return
-        }
-
-        val saved = SavedVideo(
-            uri = finalUri,
-            displayName = allocated?.displayName.orEmpty(),
-            sizeBytes = bytes,
-            durationMillis = durationMillis,
-            savedAtMillis = System.currentTimeMillis(),
-        )
-        stateSink.emit(CameraCoreEvent.VideoSaved(saved))
-        if (stopped != null) stateSink.emit(CameraCoreEvent.VideoAutoStopped(stopped))
+        return finish(current, event = null, forcedError = null, notify = false)
     }
 
-    /**
-     * A missing finaliser would leave the UI stuck in "finalising" forever and keep the camera open.
-     * The watchdog forces the state back to idle and reports the timeout instead of hiding it.
-     */
-    private fun armFinalizerWatchdog() {
-        finalizerWatchdog?.cancel()
-        finalizerWatchdog = scope.launch {
-            delay(FINALIZER_TIMEOUT_MILLIS)
-            val stillPending = synchronized(lock) { recording != null }
-            if (stillPending) {
-                stateSink.update { it.copy(video = VideoState.Idle) }
-                stateSink.emit(CameraCoreEvent.VideoFailed(CameraError.Timeout("finalize recording", FINALIZER_TIMEOUT_MILLIS)))
+    /** Waits for orderly finalization, then force cleans once the total budget has elapsed. */
+    internal suspend fun closeAndAwait(timeoutMillis: Long): Boolean {
+        val current = synchronized(lock) {
+            closed = true
+            active
+        } ?: return true
+        val completion = requestStop(current)
+        val completed = withTimeoutOrNull(timeoutMillis) {
+            completion.await()
+            true
+        } ?: false
+        if (!completed) {
+            finish(
+                current,
+                event = null,
+                forcedError = CameraError.Timeout("close recording", timeoutMillis),
+                notify = true,
+            )
+        }
+        return completed
+    }
+
+    private fun requestStop(current: ActiveRecording): CompletableDeferred<Unit> {
+        val shouldStop = synchronized(lock) {
+            if (current.stopRequested || current.finishStarted) false else {
+                current.stopRequested = true
+                true
             }
         }
+        if (!shouldStop) return current.completion
+        val handle = current.handle
+        if (handle == null) {
+            finish(current, event = null, forcedError = null, notify = false)
+            return current.completion
+        }
+
+        stateSink.update { state ->
+            val elapsed = (state.video as? VideoState.Recording)?.elapsedMillis ?: 0L
+            state.copy(video = VideoState.Finalizing(elapsed))
+        }
+        try {
+            handle.stop()
+        } catch (error: Throwable) {
+            finish(current, event = null, forcedError = CameraError.RecordingFailed(error), notify = true)
+            return current.completion
+        }
+        armFinalizerWatchdog(current)
+        return current.completion
     }
 
-    private fun currentVideo(state: com.recordingcamera.core.CameraCoreState): VideoState? {
-        val video = state.video
-        return if (video is VideoState.Recording) VideoState.Finalizing(video.elapsedMillis) else null
+    private fun onEvent(generation: Long, event: VideoRecordingEvent) {
+        val current = synchronized(lock) {
+            active?.takeIf { it.generation == generation }
+        } ?: return
+        when (event) {
+            is VideoRecordingEvent.Start -> onStart(current)
+            is VideoRecordingEvent.Status -> onStatus(current, event)
+            is VideoRecordingEvent.Pause -> updatePaused(current, true)
+            is VideoRecordingEvent.Resume -> updatePaused(current, false)
+            is VideoRecordingEvent.Finalize -> finish(current, event, forcedError = null, notify = true)
+        }
+    }
+
+    private fun onStart(current: ActiveRecording) {
+        if (current.stopRequested || current.finishStarted) return
+        stateSink.update {
+            it.copy(video = VideoState.Recording(elapsedMillis = 0L, bytesRecorded = 0L, paused = false))
+        }
+    }
+
+    private fun onStatus(current: ActiveRecording, event: VideoRecordingEvent.Status) {
+        if (current.stopRequested || current.finishStarted) return
+        stateSink.update { state ->
+            val video = state.video
+            if (video is VideoState.Recording) {
+                state.copy(
+                    video = video.copy(
+                        elapsedMillis = event.durationMillis,
+                        bytesRecorded = event.bytesRecorded,
+                    ),
+                )
+            } else {
+                state
+            }
+        }
+
+        val config = configProvider()
+        val hitDuration = config.maxDurationMillis?.let { it > 0 && event.durationMillis >= it } == true
+        val hitSize = config.maxFileBytes?.let { it > 0 && event.bytesRecorded >= it } == true
+        if (hitDuration || hitSize) {
+            synchronized(lock) {
+                if (!current.stopRequested && !current.finishStarted) {
+                    current.autoStop = if (hitDuration) AutoStopReason.MAX_DURATION else AutoStopReason.MAX_FILE_SIZE
+                }
+            }
+            requestStop(current)
+        }
+    }
+
+    private fun updatePaused(current: ActiveRecording, paused: Boolean) {
+        if (current.stopRequested || current.finishStarted) return
+        stateSink.update { state ->
+            val video = state.video
+            if (video is VideoState.Recording) state.copy(video = video.copy(paused = paused)) else state
+        }
+    }
+
+    private fun armFinalizerWatchdog(current: ActiveRecording) {
+        if (finalizerWatchdog?.isActive == true) return
+        finalizerWatchdog = scope.launch {
+            delay(finalizerTimeoutMillis)
+            finish(
+                current,
+                event = null,
+                forcedError = CameraError.Timeout("finalize recording", finalizerTimeoutMillis),
+                notify = true,
+            )
+        }
+    }
+
+    private fun finish(
+        current: ActiveRecording,
+        event: VideoRecordingEvent.Finalize?,
+        forcedError: CameraError?,
+        notify: Boolean,
+    ): Job? {
+        val shouldFinish = synchronized(lock) {
+            if (active !== current || current.finishStarted) false else {
+                current.finishStarted = true
+                true
+            }
+        }
+        if (!shouldFinish) return current.finishJob
+
+        current.allocationHandled.compareAndSet(false, true)
+        current.allocation.complete(Result.failure(CameraError.SessionClosed()))
+        finalizerWatchdog?.cancel()
+        finalizerWatchdog = null
+        val closeError = try {
+            current.handle?.close()
+            null
+        } catch (error: Throwable) {
+            error
+        }
+        val job = scope.launch {
+            val processed = withContext(ioDispatcher) {
+                try {
+                    processOutput(current, event, forcedError)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (error: Throwable) {
+                    OutputResult(error = storageError(current.displayName, error))
+                }
+            }
+            val result = if (closeError == null || processed.error != null) {
+                if (closeError != null) processed.error?.addSuppressed(closeError)
+                processed
+            } else {
+                processed.copy(error = CameraError.RecordingFailed(closeError))
+            }
+            complete(current, result, notify)
+        }
+        synchronized(lock) {
+            if (active === current) current.finishJob = job
+        }
+        return job
+    }
+
+    private fun processOutput(
+        current: ActiveRecording,
+        event: VideoRecordingEvent.Finalize?,
+        forcedError: CameraError?,
+    ): OutputResult {
+        val output = current.output ?: return OutputResult(error = forcedError)
+        if (event == null) {
+            if (current.handle == null) {
+                output.finalize(false, null)
+            } else {
+                quarantine(output, current.destination, null)
+            }
+            return OutputResult(error = forcedError)
+        }
+
+        val eventError = eventError(event, output.displayName)
+        if (event.errorCode == VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA ||
+            event.errorCode == VideoRecordEvent.Finalize.ERROR_INVALID_OUTPUT_OPTIONS
+        ) {
+            output.finalize(false, event.outputUri)
+            return OutputResult(error = eventError)
+        }
+
+        val playable = try {
+            outputValidator(output, event.outputUri)
+        } catch (error: Throwable) {
+            quarantine(output, current.destination, event.outputUri)
+            return OutputResult(error = storageError(output.displayName, error))
+        }
+        if (!playable) {
+            quarantine(output, current.destination, event.outputUri)
+            return OutputResult(
+                error = eventError ?: CameraError.RecordingFailed(
+                    IOException("finalized video has no playable video track"),
+                ),
+            )
+        }
+
+        output.finalize(true, event.outputUri)
+        val finalUri = output.expectedUri ?: event.outputUri
+        val saved = finalUri?.let { uri ->
+            SavedVideo(
+                uri = uri,
+                displayName = output.displayName,
+                sizeBytes = event.bytesRecorded,
+                durationMillis = event.durationMillis,
+                savedAtMillis = System.currentTimeMillis(),
+            )
+        }
+        val stopped = current.autoStop ?: when (event.errorCode) {
+            VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED -> AutoStopReason.MAX_DURATION
+            VideoRecordEvent.Finalize.ERROR_FILE_SIZE_LIMIT_REACHED -> AutoStopReason.MAX_FILE_SIZE
+            else -> null
+        }
+        return OutputResult(
+            saved = saved,
+            error = eventError ?: if (saved == null) CameraError.StorageFailed(output.displayName, null) else null,
+            autoStop = stopped,
+        )
+    }
+
+    private fun quarantine(output: AllocatedVideoOutput, destination: MediaDestination, resolvedUri: Uri?) {
+        try {
+            val location = output.quarantine(resolvedUri)
+            quarantineRecorder(location, destination)
+        } catch (error: Throwable) {
+            val location = QuarantinedVideoLocation(
+                output.displayName,
+                resolvedUri ?: output.expectedUri,
+                when (output) {
+                    is AppPrivateOutput -> output.file
+                    is LegacyGalleryOutput -> output.file
+                    else -> null
+                },
+            )
+            runCatching { quarantineRecorder(location, destination) }
+                .exceptionOrNull()?.let(error::addSuppressed)
+            throw error
+        }
+    }
+
+    private fun eventError(event: VideoRecordingEvent.Finalize, displayName: String): CameraError? =
+        when (event.errorCode) {
+            VideoRecordEvent.Finalize.ERROR_NONE,
+            VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED,
+            VideoRecordEvent.Finalize.ERROR_FILE_SIZE_LIMIT_REACHED,
+            -> null
+            VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE ->
+                CameraError.StorageInsufficient(displayName, event.cause)
+            else -> StorageErrorPolicy.fromThrowable(event.cause, displayName) ?: CameraError.RecordingFailed(
+                event.cause ?: IOException("CameraX finalize error ${event.errorCode}"),
+            )
+        }
+
+    private fun storageError(displayName: String, error: Throwable): CameraError =
+        StorageErrorPolicy.fromThrowable(error, displayName) ?: CameraError.StorageFailed(displayName, error)
+
+    private fun startError(error: Throwable): CameraError = when (error) {
+        is SecurityException -> CameraError.PermissionMissing(Manifest.permission.RECORD_AUDIO)
+        is CameraError -> error
+        else -> CameraError.RecordingFailed(error)
+    }
+
+    private fun complete(current: ActiveRecording, result: OutputResult, notify: Boolean) {
+        synchronized(lock) {
+            if (active === current) active = null
+        }
+        stateSink.update { it.copy(video = VideoState.Idle) }
+        if (notify) {
+            result.saved?.let { stateSink.emit(CameraCoreEvent.VideoSaved(it)) }
+            result.error?.let { stateSink.emit(CameraCoreEvent.VideoFailed(it)) }
+            if (result.saved != null && result.autoStop != null) {
+                stateSink.emit(CameraCoreEvent.VideoAutoStopped(result.autoStop))
+            }
+        }
+        current.completion.complete(Unit)
     }
 
     companion object {
         const val FINALIZER_TIMEOUT_MILLIS = 15_000L
+        const val ALLOCATION_TIMEOUT_MILLIS = 10_000L
     }
 }

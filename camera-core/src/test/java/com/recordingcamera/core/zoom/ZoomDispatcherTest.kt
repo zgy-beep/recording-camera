@@ -58,6 +58,30 @@ class ZoomDispatcherTest {
     }
 
     @Test
+    fun `hardware failures are contained and only successful writes are confirmed`() = runTest {
+        val results = mutableListOf<Pair<Float, Boolean>>()
+        var fail = true
+        val dispatcher = ZoomDispatcher(
+            scope = this,
+            watchdogMillis = 50L,
+            onResult = { ratio, success -> results += ratio to success },
+        ) { ratio ->
+            if (fail) throw IllegalStateException("camera rejected zoom")
+        }
+
+        dispatcher.submit(2f)
+        advanceUntilIdle()
+        fail = false
+        dispatcher.submit(3f)
+        advanceUntilIdle()
+
+        assertEquals(1, dispatcher.failedCount)
+        assertEquals(1, dispatcher.appliedCount)
+        assertEquals(listOf(2f to false, 3f to true), results)
+        dispatcher.close()
+    }
+
+    @Test
     fun `closing the dispatcher drops further submissions`() = runTest {
         val applied = mutableListOf<Float>()
         val dispatcher = ZoomDispatcher(this, watchdogMillis = 50L) { applied += it }

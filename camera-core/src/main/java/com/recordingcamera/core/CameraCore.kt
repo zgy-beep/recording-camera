@@ -5,41 +5,64 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCaptureSession
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraState
 import androidx.camera.core.MeteringPointFactory
 import androidx.camera.core.Preview.SurfaceProvider
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.Observer
 import com.recordingcamera.core.internal.CameraBinder
 import com.recordingcamera.core.internal.CameraCapabilitiesReader
+import com.recordingcamera.core.internal.CameraRecoveryPolicy
+import com.recordingcamera.core.internal.CameraSessionGate
+import com.recordingcamera.core.internal.CameraStateMonitor
 import com.recordingcamera.core.internal.CaptureProfile
 import com.recordingcamera.core.internal.CaptureProfileFactory
 import com.recordingcamera.core.internal.ConfigDiff
 import com.recordingcamera.core.internal.CoreStateSink
 import com.recordingcamera.core.internal.ExtensionsResolver
-import com.recordingcamera.core.photo.PendingCaptureBudget
-import com.recordingcamera.core.photo.PhotoCaptureController
-import com.recordingcamera.core.storage.PendingPhotoJournal
+import com.recordingcamera.core.internal.createCoreEventFlow
+import com.recordingcamera.core.internal.projectEvent
+import com.recordingcamera.core.internal.toSnapshot
 import com.recordingcamera.core.focus.FocusController
+import com.recordingcamera.core.photo.CameraXPhotoCaptureGateway
+import com.recordingcamera.core.photo.PhotoCaptureController
+import com.recordingcamera.core.photo.PhotoSaveQueue
+import com.recordingcamera.core.storage.PendingPhotoJournal
+import com.recordingcamera.core.storage.QuarantinedVideoStore
+import com.recordingcamera.core.storage.SinkPhotoSaveStore
+import com.recordingcamera.core.storage.pendingCaptureDirectory
+import com.recordingcamera.core.storage.toSavedPhoto
 import com.recordingcamera.core.util.SimpleLifecycleOwner
 import com.recordingcamera.core.util.WindowManagerRotationSource
 import com.recordingcamera.core.util.awaitValue
+import com.recordingcamera.core.video.CameraXVideoRecordingGateway
+import com.recordingcamera.core.video.MediaExtractorVideoOutputValidator
+import com.recordingcamera.core.video.StorageErrorPolicy
+import com.recordingcamera.core.video.VideoOutputFactory
 import com.recordingcamera.core.video.VideoRecordingController
 import com.recordingcamera.core.video.VideoStabilizationPolicy
 import com.recordingcamera.core.zoom.ZoomController
 import com.recordingcamera.core.zoom.ZoomMath
+import java.io.File
 import java.util.concurrent.Executor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 /**
  * The camera session: one CameraX binding, one zoom/focus/torch owner, one ordered event stream.
@@ -54,8 +77,9 @@ import kotlinx.coroutines.flow.update
  * core.capture()
  * ```
  *
- * Threading: every public method is safe to call from the main thread. `open`, `switchLens` and
- * `focusAt` are suspending; everything else starts the work and reports through [state] and [events].
+ * Threading: every public method is safe to call from the main thread. `open`, `switchLens`,
+ * `updateConfig`, `focusAt` and `closeAndAwait` are suspending; other operations start work and
+ * report through [state] and [events].
  * The class owns a main-immediate coroutine scope that survives rebinds, so collectors do not have
  * to re-subscribe when the lens or the use case set changes.
  */
@@ -71,13 +95,17 @@ class CameraCore(
     private val binder = CameraBinder(appContext)
 
     private val _state = MutableStateFlow(CameraCoreState())
+
+    /** Latest process-local state; artifact fields are not a durable media history. */
     val state: StateFlow<CameraCoreState> = _state.asStateFlow()
 
-    private val _events = MutableSharedFlow<CameraCoreEvent>(
-        replay = 0,
-        extraBufferCapacity = 32,
-        onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
-    )
+    private val _events = createCoreEventFlow()
+
+    /**
+     * Best-effort immediate notifications with no replay and a bounded drop-oldest buffer.
+     * Successful artifacts are persisted before notification. Hosts needing a complete history must
+     * maintain their own index or query the destination instead of relying on event delivery.
+     */
     val events: SharedFlow<CameraCoreEvent> = _events.asSharedFlow()
 
     private val stateSink = object : CoreStateSink {
@@ -87,17 +115,13 @@ class CameraCore(
         }
 
         override fun emit(event: CameraCoreEvent) {
-            // Mirror the newest artifacts into the state so a host that re-attaches (or missed the
-            // event while collecting) can still show the last capture without replaying the flow.
-            when (event) {
-                is CameraCoreEvent.PhotoSaved -> _state.update { it.copy(lastPhoto = event.photo) }
-                is CameraCoreEvent.RecoveredPhoto -> _state.update { it.copy(lastPhoto = event.photo) }
-                is CameraCoreEvent.VideoSaved -> _state.update { it.copy(lastVideo = event.video) }
-                else -> Unit
-            }
+            _state.update { current -> current.projectEvent(event) }
             _events.tryEmit(event)
         }
     }
+
+    private val sessionGate = CameraSessionGate()
+    private val cameraStateMonitor = CameraStateMonitor(stateSink, ::onSessionInterrupted)
 
     /** Configuration of the current (or next) session. */
     var config: CameraCoreConfig = initialConfig
@@ -105,12 +129,55 @@ class CameraCore(
 
     private var provider: ProcessCameraProvider? = null
     private var session: CameraBinder.BoundSession? = null
+    private var observedCameraState: LiveData<CameraState>? = null
+    private var cameraStateObserver: Observer<CameraState>? = null
+    private var recoveryJob: Job? = null
+    private var recoveryAttempts = 0
     private var zoom: ZoomController? = null
     private var focus: FocusController? = null
     private var photo: PhotoCaptureController? = null
     private var video: VideoRecordingController? = null
     private var decision: VideoStabilizationPolicy.Decision =
         VideoStabilizationPolicy.Decision(false, initialConfig.video.quality, initialConfig.video.frameRate)
+
+    private val photoSaves = PhotoSaveQueue(
+        journal = PendingPhotoJournal.create(appContext),
+        pendingDirectory = pendingCaptureDirectory(appContext),
+        legacyJournalFile = File(appContext.filesDir, "camera-core/pending_photos.tsv"),
+        legacyPendingDirectory = File(appContext.filesDir, "camera-core/pending"),
+        legacyDestination = { config.photo.destination },
+        storage = SinkPhotoSaveStore(appContext),
+        scope = scope,
+        onEvent = { event ->
+            when (event) {
+                is PhotoSaveQueue.Event.Saved -> {
+                    val saved = event.photo.toSavedPhoto(event.lens, event.capturedAtMillis)
+                    stateSink.emit(
+                        if (event.recovered) {
+                            CameraCoreEvent.RecoveredPhoto(saved)
+                        } else {
+                            CameraCoreEvent.PhotoSaved(saved)
+                        },
+                    )
+                }
+                is PhotoSaveQueue.Event.Failed ->
+                    stateSink.emit(CameraCoreEvent.PhotoSaveFailed(event.displayName, event.error))
+            }
+        },
+        onState = { pending, queued ->
+            _state.update { current ->
+                current.copy(
+                    photo = if (pending > 0 || queued > 0) {
+                        PhotoState.Busy(pending = pending, queued = queued)
+                    } else {
+                        PhotoState.Idle
+                    },
+                )
+            }
+        },
+    )
+
+    private val quarantinedVideoStore = QuarantinedVideoStore(appContext)
 
     private var activeRotationSource: RotationSource = RotationSource.Zero
     private var surfaceProvider: SurfaceProvider? = null
@@ -120,26 +187,98 @@ class CameraCore(
     // ------------------------------------------------------------------------------------ session
 
     /**
-     * Opens (or re-opens) the session and binds every use case that survived the degrade chain.
+     * Opens (or re-opens) the session and returns success only after the current camera is really OPEN.
      * Failures are returned instead of thrown so callers can decide whether to retry or degrade.
+     * Coroutine cancellation is propagated; closing the core invalidates an in-flight open.
      */
     @JvmName("open")
-    suspend fun open(config: CameraCoreConfig = this.config): Result<Unit> {
+    suspend fun open(config: CameraCoreConfig = this.config): Result<Unit> =
+        runUserSessionOperation { openInternal(config) }
+
+    /** Switches to the other physical camera and rebinds; zoom is preserved and clamped. */
+    @JvmName("switchLens")
+    suspend fun switchLens(lens: CameraLens): Result<Unit> = runUserSessionOperation {
+        if (lens == config.lens && state.value.status == CameraStatus.READY) {
+            Result.success(Unit)
+        } else {
+            openInternal(config.copy(lens = lens))
+        }
+    }
+
+    /**
+     * Applies a new configuration, rebinding only when the request actually needs it.
+     *
+     * Session operations are serialized. While a recording is in progress a rebind is refused with
+     * [CameraError.InvalidState] instead of killing the file.
+     */
+    @JvmName("updateConfig")
+    suspend fun updateConfig(config: CameraCoreConfig): Result<Unit> = runUserSessionOperation {
+        if (ConfigDiff.requiresRebind(this.config, config)) {
+            if (video?.isActive == true) {
+                return@runUserSessionOperation Result.failure(
+                    CameraError.InvalidState("stop the active recording before changing the bound profile"),
+                )
+            }
+            return@runUserSessionOperation openInternal(config)
+        }
+        applyLiveConfig(config)
+        Result.success(Unit)
+    }
+
+    private fun applyLiveConfig(config: CameraCoreConfig) {
+        val previousConfig = this.config
+        this.config = config
+        // An extension pipeline owns its own flash decision; respect it while the extension is on.
+        val extensionActive = state.value.activeExtension != null
+        session?.imageCapture?.flashMode =
+            if (extensionActive) FlashMode.OFF.imageCaptureMode else config.photo.flashMode.imageCaptureMode
+        if (previousConfig.rotationSource !== config.rotationSource) {
+            activeRotationSource = config.rotationSource ?: WindowManagerRotationSource(appContext)
+        }
+        val rotation = activeRotationSource.currentRotation()
+        session?.imageCapture?.targetRotation = rotation
+        session?.preview?.targetRotation = rotation
+        if (video?.isActive != true) session?.videoCapture?.targetRotation = rotation
+        _state.update { current ->
+            current.copy(
+                lens = config.lens,
+                flashMode = if (extensionActive) FlashMode.OFF else config.photo.flashMode,
+                error = if (current.status == CameraStatus.INTERRUPTED) current.error else null,
+            )
+        }
+    }
+
+    private suspend fun runUserSessionOperation(
+        operation: suspend () -> Result<Unit>,
+    ): Result<Unit> {
         if (closed) return Result.failure(CameraError.SessionClosed())
+        recoveryJob?.cancel()
+        recoveryJob = null
+        recoveryAttempts = 0
+        return try {
+            sessionGate.run { operation() }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: CameraError.SessionClosed) {
+            Result.failure(error)
+        }
+    }
+
+    private suspend fun openInternal(config: CameraCoreConfig): Result<Unit> {
         if (video?.isActive == true) {
             return Result.failure(CameraError.InvalidState("stop the active recording before rebinding"))
         }
-        // Binding without the permission ends in an opaque SecurityException deep inside CameraX,
-        // and sometimes in a zero-use-case session that looks "ready" but never renders.
+        val generation = sessionGate.begin()
         val missingCamera = missingPermissions(appContext, audioEnabled = false).firstOrNull()
         if (missingCamera != null) {
             val error = CameraError.PermissionMissing(missingCamera)
             this.config = config
-            fail(error)
+            fail(error, generation)
             return Result.failure(error)
         }
         this.config = config
-        // A lens switch or a rebind must not throw the user's zoom away.
+        photoSaves.updateLimits(config.photo.maxPendingCaptures, config.photo.maxPendingBytes)
+        photoSaves.start()
         val previousZoomRatio = state.value.zoomRatio
         _state.update {
             it.copy(
@@ -152,69 +291,39 @@ class CameraCore(
         lifecycleOwner.resume()
 
         return try {
-            // Drop the previous binding first: CameraX refuses a second bind for the same owner and
-            // the zoom/focus controllers must not keep stale CameraControl references.
+            if (photo?.closeAndAwait(config.openTimeoutMillis) == false) {
+                throw CameraError.Timeout("photo capture drain", config.openTimeoutMillis)
+            }
+            if (!sessionGate.isCurrent(generation)) throw CameraError.SessionClosed()
+            detachCameraStateObserver()
             detachControllers()
             runCatching { provider?.unbindAll() }
 
             val cameraProvider = obtainProvider(config)
+            if (!sessionGate.isCurrent(generation)) throw CameraError.SessionClosed()
             provider = cameraProvider
-            bindSession(cameraProvider, config, previousZoomRatio)
+            val opened = bindSession(cameraProvider, config, previousZoomRatio, generation)
+            val ready = withTimeoutOrNull(config.openTimeoutMillis) {
+                opened.await()
+                true
+            } ?: false
+            if (!ready) throw CameraError.Timeout("camera open", config.openTimeoutMillis)
+            if (!sessionGate.isCurrent(generation)) throw CameraError.SessionClosed()
             Result.success(Unit)
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: CameraError) {
-            fail(error)
-            Result.failure(error)
+            if (!sessionGate.isCurrent(generation)) {
+                Result.failure(CameraError.SessionClosed())
+            } else {
+                if (state.value.status != CameraStatus.INTERRUPTED) fail(error, generation)
+                Result.failure(error)
+            }
         } catch (error: Throwable) {
             val wrapped = CameraError.BindFailed(0, error)
-            fail(wrapped)
+            if (sessionGate.isCurrent(generation)) fail(wrapped, generation)
             Result.failure(wrapped)
         }
-    }
-
-    /** Switches to the other physical camera and rebinds; zoom is preserved and clamped. */
-    @JvmName("switchLens")
-    suspend fun switchLens(lens: CameraLens): Result<Unit> {
-        if (lens == config.lens && state.value.status == CameraStatus.READY) return Result.success(Unit)
-        return open(config.copy(lens = lens))
-    }
-
-    /**
-     * Applies a new configuration, rebinding only when the request actually needs it.
-     *
-     * Flash mode, destination folders, mirroring, bit rate and the auto-stop limits are read per
-     * capture or per recording, so they are applied in place and the preview keeps running. Anything
-     * the use cases resolve when they are built (lens, extension, quality buckets, bind set, still
-     * budgets) triggers a rebind through [open]. While a recording is in progress a rebind is refused
-     * with [CameraError.InvalidState] instead of killing the file.
-     */
-    @JvmName("updateConfig")
-    suspend fun updateConfig(config: CameraCoreConfig): Result<Unit> {
-        if (closed) return Result.failure(CameraError.SessionClosed())
-        if (ConfigDiff.requiresRebind(this.config, config)) {
-            if (video?.isActive == true) {
-                return Result.failure(
-                    CameraError.InvalidState(
-                        "stop the active recording before changing the bound profile",
-                    ),
-                )
-            }
-            return open(config)
-        }
-        this.config = config
-        // An extension pipeline owns its own flash decision; respect it while the extension is on.
-        val extensionActive = state.value.activeExtension != null
-        session?.imageCapture?.flashMode =
-            if (extensionActive) FlashMode.OFF.imageCaptureMode else config.photo.flashMode.imageCaptureMode
-        _state.update {
-            it.copy(
-                lens = config.lens,
-                flashMode = if (extensionActive) FlashMode.OFF else config.photo.flashMode,
-                error = null,
-            )
-        }
-        return Result.success(Unit)
     }
 
     companion object {
@@ -252,18 +361,97 @@ class CameraCore(
             }
     }
 
+    private var cleanupJobs: List<Job> = emptyList()
+    private var orderlyCloseResult: kotlinx.coroutines.CompletableDeferred<Boolean>? = null
+
     override fun close() {
         if (closed) return
+        prepareClose()
+        val videoCleanup = video?.close()
+        val photoCleanup = photoSaves.close()
+        finishClose(listOfNotNull(videoCleanup, photoCleanup))
+    }
+
+    /**
+     * Closes once and waits for accepted sensor callbacks, photo saves and video finalization within
+     * one total budget. Returns false on timeout; forced cleanup continues and unfinished photos
+     * remain journalled. Cancellation of the caller does not cancel the shared close operation.
+     */
+    suspend fun closeAndAwait(timeoutMillis: Long = 10_000L): Boolean {
+        require(timeoutMillis >= 0L) { "timeoutMillis must be non-negative" }
+        val completion = withContext(Dispatchers.Main.immediate) { beginOrderlyClose(timeoutMillis) }
+        return withTimeoutOrNull(timeoutMillis) { completion.await() } ?: false
+    }
+
+    private fun prepareClose() {
         closed = true
-        video?.close()
+        sessionGate.close()
+        recoveryJob?.cancel()
+        recoveryJob = null
+        detachCameraStateObserver(CameraError.SessionClosed())
+        zoom?.close()
+        focus?.close()
+        photo?.close()
+        _state.update { it.copy(status = CameraStatus.CLOSED) }
+    }
+
+    private fun beginOrderlyClose(timeoutMillis: Long): kotlinx.coroutines.CompletableDeferred<Boolean> {
+        orderlyCloseResult?.let { return it }
+        val result = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        orderlyCloseResult = result
+        if (closed) {
+            if (cleanupJobs.isEmpty()) {
+                result.complete(true)
+            } else {
+                val remaining = java.util.concurrent.atomic.AtomicInteger(cleanupJobs.size)
+                cleanupJobs.forEach { job ->
+                    job.invokeOnCompletion {
+                        if (remaining.decrementAndGet() == 0) result.complete(true)
+                    }
+                }
+            }
+            return result
+        }
+
+        prepareClose()
+        val videoController = video
+        val photoController = photo
+        var photoCleanup: Job? = null
+        scope.launch {
+            var forcedVideoCleanup: Job? = null
+            val completed = withTimeoutOrNull(timeoutMillis) {
+                val capturesDrained = photoController?.closeAndAwait(timeoutMillis) ?: true
+                photoCleanup = photoSaves.close()
+                val videoCompleted = videoController?.closeAndAwait(timeoutMillis) ?: true
+                photoCleanup?.join()
+                capturesDrained && videoCompleted
+            } ?: false
+            if (!completed) {
+                forcedVideoCleanup = videoController?.close()
+                photoCleanup = photoSaves.close()
+                photoSaves.forceClose()
+            }
+            finishClose(listOfNotNull(forcedVideoCleanup, photoCleanup))
+            result.complete(completed)
+        }
+        return result
+    }
+
+    private fun finishClose(cleanups: List<Job>) {
         zoom?.close()
         detachControllers()
         runCatching { lifecycleOwner.destroy() }
-        mainExecutor.execute { runCatching { provider?.unbindAll() } }
+        val cameraProvider = provider
+        mainExecutor.execute { runCatching { cameraProvider?.unbindAll() } }
         provider = null
         session = null
-        _state.update { it.copy(status = CameraStatus.CLOSED, video = VideoState.Idle, photo = PhotoState.Idle) }
-        scope.cancel()
+        _state.update { it.copy(status = CameraStatus.CLOSED, video = VideoState.Idle) }
+        cleanupJobs = cleanups
+        if (cleanups.isEmpty()) {
+            scope.cancel()
+        } else {
+            scope.launch { cleanups.forEach { it.join() } }.invokeOnCompletion { scope.cancel() }
+        }
     }
 
     private suspend fun obtainProvider(config: CameraCoreConfig): ProcessCameraProvider =
@@ -274,7 +462,8 @@ class CameraCore(
         cameraProvider: ProcessCameraProvider,
         config: CameraCoreConfig,
         previousZoomRatio: Float,
-    ) {
+        generation: Long,
+    ): kotlinx.coroutines.CompletableDeferred<Unit> {
         val baseSelector = config.lens.selector()
         if (!cameraProvider.hasCamera(baseSelector)) {
             throw CameraError.CameraUnavailable(config.lens, null)
@@ -310,6 +499,23 @@ class CameraCore(
         val focusController = focus ?: FocusController(scope, stateSink).also { focus = it }
         focusController.setMeteringPointFactory(meteringPointFactory)
 
+        val opened = cameraStateMonitor.start(generation)
+        val liveData = cameraInfo.cameraState
+        val observer = Observer<CameraState> {
+            // CameraX forwards states asynchronously; its callback can replay a stale value.
+            val cameraState = liveData.value ?: return@Observer
+            if (sessionGate.isCurrent(generation)) {
+                cameraStateMonitor.onCameraState(generation, cameraState.toSnapshot())
+                if (cameraState.type == CameraState.Type.OPEN && state.value.status == CameraStatus.READY) {
+                    onCameraOpen()
+                }
+            }
+        }
+        observedCameraState = liveData
+        cameraStateObserver = observer
+        // Observe before binding so a replayed OPEN cannot stand in for this binding's open.
+        liveData.observeForever(observer)
+
         val bound = binder.bind(
             provider = cameraProvider,
             lifecycleOwner = lifecycleOwner,
@@ -325,6 +531,10 @@ class CameraCore(
             analysisSupported = extension.imageAnalysisSupported,
             focusCallback = focusController.captureCallback,
         )
+        if (!sessionGate.isCurrent(generation)) {
+            cameraProvider.unbindAll()
+            throw CameraError.SessionClosed()
+        }
         session = bound
         surfaceProvider?.let { bound.preview.setSurfaceProvider(it) }
 
@@ -345,34 +555,38 @@ class CameraCore(
 
         focusController.attach(cameraControl)
 
-        val budget = PendingCaptureBudget(config.photo.maxPendingCaptures, config.photo.maxPendingBytes)
         photo = PhotoCaptureController(
-            context = appContext,
-            scope = scope,
+            saveQueue = photoSaves,
             mainExecutor = mainExecutor,
-            stateSink = stateSink,
-            journal = PendingPhotoJournal.create(appContext),
-            budget = budget,
             configProvider = { this.config.photo },
             lensProvider = { this.config.lens },
-            imageCaptureProvider = { session?.imageCapture },
-            rotationSource = rotationSource,
-        ).also { it.recoverPending() }
+            gatewayProvider = {
+                session?.imageCapture?.let(::CameraXPhotoCaptureGateway)
+            },
+            rotationSource = { activeRotationSource },
+        )
 
         video = VideoRecordingController(
-            context = appContext,
             scope = scope,
             mainExecutor = mainExecutor,
             stateSink = stateSink,
             configProvider = { this.config.video },
-            videoCaptureProvider = { session?.videoCapture },
+            videoGatewayProvider = {
+                session?.videoCapture?.let { CameraXVideoRecordingGateway(appContext, it) }
+            },
             decisionProvider = { decision },
-            rotationSource = rotationSource,
+            outputAllocator = { destination, displayName ->
+                VideoOutputFactory.allocate(appContext, destination, displayName)
+            },
+            outputValidator = MediaExtractorVideoOutputValidator(appContext)::isPlayable,
+            quarantineRecorder = { location, destination ->
+                quarantinedVideoStore.record(location, destination, System.currentTimeMillis())
+            },
         )
 
         _state.update {
             it.copy(
-                status = CameraStatus.READY,
+                status = CameraStatus.OPENING,
                 lens = config.lens,
                 capabilities = capabilities,
                 availableUseCases = bound.useCases,
@@ -383,10 +597,63 @@ class CameraCore(
                 error = null,
             )
         }
+
+        return opened
     }
 
     private fun availableLenses(cameraProvider: ProcessCameraProvider): Set<CameraLens> =
         CameraLens.values().filterTo(mutableSetOf()) { cameraProvider.hasCamera(it.selector()) }
+
+    private fun detachCameraStateObserver(cause: CameraError? = null) {
+        val liveData = observedCameraState
+        val observer = cameraStateObserver
+        observedCameraState = null
+        cameraStateObserver = null
+        cameraStateMonitor.detach(cause)
+        if (liveData != null && observer != null) liveData.removeObserver(observer)
+    }
+
+    private fun onCameraOpen() {
+        recoveryAttempts = 0
+        if (state.value.status == CameraStatus.INTERRUPTED) {
+            recoveryJob?.cancel()
+            recoveryJob = null
+        }
+    }
+
+    private fun onSessionInterrupted(error: CameraError) {
+        if (closed) return
+        val videoCleanup = video?.close()
+        if (error.isRecoverable) scheduleRecovery(videoCleanup)
+    }
+
+    private fun scheduleRecovery(videoCleanup: Job? = null) {
+        if (closed || recoveryJob?.isActive == true ||
+            !CameraRecoveryPolicy.canAttempt(recoveryAttempts)
+        ) {
+            return
+        }
+        val attempt = recoveryAttempts++
+        recoveryJob = scope.launch {
+            delay(CameraRecoveryPolicy.delayMillis(attempt))
+            if (videoCleanup != null) {
+                withTimeoutOrNull(3_000L) { videoCleanup.join() }
+            }
+            if (closed) return@launch
+            val result = try {
+                sessionGate.run { openInternal(config) }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: CameraError) {
+                Result.failure(error)
+            } catch (error: Throwable) {
+                Result.failure(CameraError.BindFailed(0, error))
+            }
+            recoveryJob = null
+            val failure = result.exceptionOrNull() as? CameraError
+            if (failure?.isRecoverable == true) scheduleRecovery()
+        }
+    }
 
     private fun detachControllers() {
         zoom?.detach()
@@ -395,14 +662,16 @@ class CameraCore(
         focus?.detach()
         video?.close()
         video = null
-        // Closing keeps its queued saves draining; dropping the reference without closing would leave
-        // a worker coroutine per rebind behind.
+        // Only this CameraX generation is detached; the CameraCore-owned save queue survives rebinds.
         photo?.close()
         photo = null
     }
 
-    private fun fail(error: CameraError) {
+    private fun fail(error: CameraError, generation: Long) {
+        if (!sessionGate.isCurrent(generation)) return
+        detachCameraStateObserver()
         detachControllers()
+        runCatching { provider?.unbindAll() }
         session = null
         _state.update { it.copy(status = CameraStatus.FAILED, error = error) }
         _events.tryEmit(CameraCoreEvent.SessionFailed(error))
@@ -441,21 +710,44 @@ class CameraCore(
         return controller.capture()
     }
 
-    /** Number of stills that are captured but not persisted yet. */
-    val pendingPhotos: Int get() = photo?.inFlight ?: 0
+    /** Number of journalled captures still owned by this core, including saves awaiting retry. */
+    val pendingPhotos: Int get() = photoSaves.inFlight
 
-    /** Retries saves that failed earlier (revoked SAF grant, storage full, ...). */
-    fun retryFailedPhotoSaves(): Int = photo?.retryFailedSaves() ?: 0
+    /** Retries saves within the persistent attempt limit and existing capture budget. */
+    fun retryFailedPhotoSaves(): Int = photoSaves.retryFailedSaves()
 
+    /**
+     * Requests a flash change. Standard pipelines rebind asynchronously when capture mode/ZSL must
+     * change; vendor extensions keep their own flash policy. Observe [state] for the applied result.
+     */
     fun setFlashMode(mode: FlashMode) {
-        config = config.copy(photo = config.photo.copy(flashMode = mode))
-        // ImageCapture accepts a mode change without rebinding, which keeps the preview alive.
-        session?.imageCapture?.flashMode = mode.imageCaptureMode
-        _state.update { it.copy(flashMode = mode) }
+        if (closed || config.photo.flashMode == mode) return
+        val updated = config.copy(photo = config.photo.copy(flashMode = mode))
+        if (session == null) {
+            config = updated
+            _state.update { it.copy(flashMode = mode) }
+            return
+        }
+        scope.launch {
+            val result = runUserSessionOperation {
+                if (state.value.activeExtension != null) {
+                    applyLiveConfig(updated)
+                    Result.success(Unit)
+                } else {
+                    openInternal(updated)
+                }
+            }
+            val throwable = result.exceptionOrNull()
+            val error = throwable as? CameraError ?: throwable?.let { CameraError.BindFailed(0, it) }
+            if (!closed && error != null && state.value.error !== error) {
+                stateSink.emit(CameraCoreEvent.SessionFailed(error))
+            }
+        }
     }
 
     // -------------------------------------------------------------------------------------- video
 
+    /** Returns success when preparation is accepted, not when CameraX has emitted Start. */
     @JvmName("startRecording")
     fun startRecording(): Result<Unit> {
         val controller = video ?: return Result.failure(CameraError.NotReady("no session is open"))
@@ -483,6 +775,36 @@ class CameraCore(
     fun pauseRecording(): Boolean = video?.pause() ?: false
 
     fun resumeRecording(): Boolean = video?.resume() ?: false
+
+    /** Lists rejected recordings after process restart; these are not normal saved videos. */
+    @JvmName("listQuarantinedVideos")
+    suspend fun listQuarantinedVideos(): Result<List<QuarantinedVideo>> = withContext(Dispatchers.IO) {
+        try {
+            Result.success(quarantinedVideoStore.list())
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: Throwable) {
+            Result.failure(
+                StorageErrorPolicy.fromThrowable(error, "quarantine index")
+                    ?: CameraError.StorageFailed("quarantine index", error),
+            )
+        }
+    }
+
+    /** Deletes one rejected recording and its durable index entry, or returns false for an unknown ID. */
+    @JvmName("deleteQuarantinedVideo")
+    suspend fun deleteQuarantinedVideo(id: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        try {
+            Result.success(quarantinedVideoStore.delete(id))
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: Throwable) {
+            Result.failure(
+                StorageErrorPolicy.fromThrowable(error, "quarantined video")
+                    ?: CameraError.StorageFailed("quarantined video", error),
+            )
+        }
+    }
 
     // ------------------------------------------------------------------------------- zoom / focus
 
@@ -526,17 +848,23 @@ class CameraCore(
     /** Torch (video light) toggle; independent from the still-capture flash mode. */
     @JvmName("setTorch")
     fun setTorch(enabled: Boolean): Result<Unit> {
+        if (state.value.status != CameraStatus.READY) {
+            return Result.failure(CameraError.NotReady("camera status is ${state.value.status}"))
+        }
         val control = session?.camera?.cameraControl
             ?: return Result.failure(CameraError.NotReady("no session is open"))
         if (state.value.capabilities?.hasFlashUnit == false) {
             return Result.failure(CameraError.Unsupported("this camera has no flash unit"))
         }
+        val generation = sessionGate.current()
         val future = control.enableTorch(enabled)
         future.addListener(
             {
                 // CameraX reports failure through the future, not through an exception.
                 val applied = runCatching { future.get() }.isSuccess
-                if (applied) _state.update { it.copy(torchEnabled = enabled) }
+                if (applied && sessionGate.isCurrent(generation) && state.value.status == CameraStatus.READY) {
+                    _state.update { it.copy(torchEnabled = enabled) }
+                }
             },
             mainExecutor,
         )

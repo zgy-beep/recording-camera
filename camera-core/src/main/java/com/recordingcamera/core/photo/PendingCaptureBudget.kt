@@ -9,16 +9,23 @@ package com.recordingcamera.core.photo
  *  - bytes, because a 50 MP JPEG is ~15 MB and eight of them already fill a modest heap of storage.
  */
 internal class PendingCaptureBudget(
-    private val maxItems: Int,
-    private val maxBytes: Long,
+    maxItems: Int,
+    maxBytes: Long,
 ) {
 
     private val lock = Any()
+    private var maxItems = maxItems
+    private var maxBytes = maxBytes
     private var items = 0
     private var bytes = 0L
 
     val pending: Int get() = synchronized(lock) { items }
     val pendingBytes: Long get() = synchronized(lock) { bytes }
+
+    fun updateLimits(maxItems: Int, maxBytes: Long) = synchronized(lock) {
+        this.maxItems = maxItems
+        this.maxBytes = maxBytes
+    }
 
     fun canAccept(): Boolean = synchronized(lock) {
         items < maxItems.coerceAtLeast(1) && bytes < maxBytes.coerceAtLeast(1L)

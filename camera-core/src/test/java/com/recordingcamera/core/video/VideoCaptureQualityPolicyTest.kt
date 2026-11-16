@@ -60,9 +60,20 @@ class VideoCaptureQualityPolicyTest {
     }
 
     @Test
-    fun `a supported frame rate is requested exactly`() {
+    fun `a supported frame rate uses an advertised range`() {
         assertEquals(30..30, VideoOutputFactory.clampToSupported(30, listOf(15..30, 30..30)))
-        assertEquals(60..60, VideoOutputFactory.clampToSupported(60, listOf(30..60)))
+        assertEquals(30..60, VideoOutputFactory.clampToSupported(60, listOf(30..60)))
+    }
+
+    @Test
+    fun `stabilized quality fallback preserves the requested quality first`() {
+        assertEquals(
+            listOf(VideoQuality.HD, VideoQuality.SD, VideoQuality.LOWEST, VideoQuality.FHD),
+            VideoOutputFactory.stabilizedQualityCandidates(VideoQuality.HD),
+        )
+        assertTrue(VideoOutputFactory.stabilizedQualityCandidates(VideoQuality.FHD).none {
+            it == VideoQuality.UHD || it == VideoQuality.HIGHEST
+        })
     }
 
     @Test

@@ -28,6 +28,7 @@ import android.util.Range
 import com.recordingcamera.core.MediaDestination
 import com.recordingcamera.core.VideoConfig
 import com.recordingcamera.core.VideoQuality
+import com.recordingcamera.core.storage.QuarantinedVideoLocation
 import com.recordingcamera.core.storage.fileUri
 import java.io.File
 import java.io.IOException
@@ -51,11 +52,9 @@ internal object VideoOutputFactory {
 
         val quality = decision.quality.toCameraxQuality()
         val selector = if (decision.stabilizationEnabled) {
-            // Stabilised modes are published for the smaller qualities; ordering FHD first keeps
-            // the promise instead of falling back to an unstabilised HIGHEST recording.
             QualitySelector.fromOrderedList(
-                listOf(Quality.FHD, Quality.HD, Quality.SD),
-                FallbackStrategy.lowerQualityOrHigherThan(Quality.SD),
+                stabilizedQualityCandidates(decision.quality).map { it.toCameraxQuality() },
+                FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD),
             )
         } else {
             QualitySelector.from(quality, FallbackStrategy.higherQualityOrLowerThan(quality))
@@ -76,6 +75,13 @@ internal object VideoOutputFactory {
         VideoQuality.FHD -> 20_000_000
         VideoQuality.UHD -> 45_000_000
         VideoQuality.HIGHEST -> 45_000_000
+    }
+
+    internal fun stabilizedQualityCandidates(quality: VideoQuality): List<VideoQuality> {
+        val supported = VideoQuality.values().take(VideoQuality.FHD.ordinal + 1)
+        val requested = quality.coerceAtMost(VideoQuality.FHD)
+        return (requested.ordinal downTo 0).map(supported::get) +
+            ((requested.ordinal + 1)..supported.lastIndex).map(supported::get)
     }
 
     /**
@@ -109,8 +115,10 @@ internal object VideoOutputFactory {
      */
     internal fun clampToSupported(fps: Int, ranges: List<IntRange>): IntRange? {
         if (fps <= 0) return null
-        val exact = ranges.firstOrNull { fps in it }
-        if (exact != null) return fps..fps
+        val exact = ranges.filter { fps in it }.minWithOrNull(
+            compareBy<IntRange> { it.last - it.first }.thenBy { it.last },
+        )
+        if (exact != null) return exact
         return ranges.minByOrNull { range ->
             when {
                 fps < range.first -> range.first - fps
@@ -161,15 +169,21 @@ internal object VideoOutputFactory {
     fun allocate(context: Context, destination: MediaDestination, displayName: String): AllocatedVideoOutput =
         when (destination) {
             is MediaDestination.AppPrivate -> AppPrivateOutput(
-                File(context.filesDir, "camera-core/videos/$displayName"),
+                StorageErrorPolicy.prepareFile(File(context.filesDir, "camera-core/videos/$displayName")),
             )
 
             is MediaDestination.Gallery -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                StorageErrorPolicy.prepareMediaStore(displayName)
                 MediaStoreOutput(context, displayName, destination.normalizedRelativePath())
             } else {
                 LegacyGalleryOutput(
                     context,
-                    File(Environment.getExternalStorageDirectory(), "${destination.normalizedRelativePath()}/$displayName"),
+                    StorageErrorPolicy.prepareFile(
+                        File(
+                            Environment.getExternalStorageDirectory(),
+                            "${destination.normalizedRelativePath()}/$displayName",
+                        ),
+                    ),
                 )
             }
 
@@ -194,8 +208,8 @@ internal object VideoOutputFactory {
     }
 }
 
-/** A reserved recording destination that knows how to finalise or roll itself back. */
-internal sealed class AllocatedVideoOutput {
+/** A reserved recording destination that knows how to finalise, roll back or quarantine itself. */
+internal abstract class AllocatedVideoOutput {
     abstract val options: OutputOptions
     abstract val displayName: String
 
@@ -203,21 +217,27 @@ internal sealed class AllocatedVideoOutput {
     abstract val expectedUri: Uri?
 
     abstract fun finalize(success: Boolean, resolvedUri: Uri?)
+    abstract fun quarantine(resolvedUri: Uri?): QuarantinedVideoLocation
 }
 
-internal class AppPrivateOutput(private val file: File) : AllocatedVideoOutput() {
+internal class AppPrivateOutput(internal val file: File) : AllocatedVideoOutput() {
     override val options: OutputOptions = FileOutputOptions.Builder(file).build()
     override val displayName: String = file.name
     override val expectedUri: Uri get() = fileUri(file)
 
     override fun finalize(success: Boolean, resolvedUri: Uri?) {
-        if (!success) file.delete()
+        if (!success && file.exists() && !file.delete()) {
+            throw IOException("could not delete ${file.absolutePath}")
+        }
     }
+
+    override fun quarantine(resolvedUri: Uri?): QuarantinedVideoLocation =
+        quarantineFile(file, displayName)
 }
 
 internal class LegacyGalleryOutput(
     private val context: Context,
-    private val file: File,
+    internal val file: File,
 ) : AllocatedVideoOutput() {
     override val options: OutputOptions = FileOutputOptions.Builder(file).build()
     override val displayName: String = file.name
@@ -225,7 +245,7 @@ internal class LegacyGalleryOutput(
 
     override fun finalize(success: Boolean, resolvedUri: Uri?) {
         if (!success) {
-            file.delete()
+            if (file.exists() && !file.delete()) throw IOException("could not delete ${file.absolutePath}")
             return
         }
         // Pre-Q there is no MediaStore row until the file is scanned.
@@ -236,6 +256,18 @@ internal class LegacyGalleryOutput(
             null,
         )
     }
+
+    override fun quarantine(resolvedUri: Uri?): QuarantinedVideoLocation =
+        quarantineFile(file, displayName)
+}
+
+private fun quarantineFile(file: File, displayName: String): QuarantinedVideoLocation {
+    if (!file.exists()) return QuarantinedVideoLocation(displayName, null, null)
+    val target = File(file.parentFile, "${file.name}.invalid")
+    if (target.exists() || !file.renameTo(target)) {
+        throw IOException("could not quarantine ${file.absolutePath}")
+    }
+    return QuarantinedVideoLocation(displayName, fileUri(target), target)
 }
 
 internal class MediaStoreOutput(
@@ -263,17 +295,28 @@ internal class MediaStoreOutput(
     override fun finalize(success: Boolean, resolvedUri: Uri?) {
         val uri = resolvedUri ?: return
         if (!success) {
-            runCatching { context.contentResolver.delete(uri, null, null) }
+            context.contentResolver.delete(uri, null, null)
             return
         }
-        runCatching {
-            context.contentResolver.update(
-                uri,
-                ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) },
-                null,
-                null,
-            )
-        }
+        val updated = context.contentResolver.update(
+            uri,
+            ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) },
+            null,
+            null,
+        )
+        if (updated != 1) throw IOException("could not publish $displayName")
+    }
+
+    override fun quarantine(resolvedUri: Uri?): QuarantinedVideoLocation {
+        val uri = resolvedUri ?: return QuarantinedVideoLocation(displayName, null, null)
+        val updated = context.contentResolver.update(
+            uri,
+            ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 1) },
+            null,
+            null,
+        )
+        if (updated != 1) throw IOException("could not quarantine $displayName")
+        return QuarantinedVideoLocation(displayName, uri, null)
     }
 
     private companion object {
@@ -292,8 +335,28 @@ internal class DocumentTreeOutput private constructor(
     override val expectedUri: Uri get() = documentUri
 
     override fun finalize(success: Boolean, resolvedUri: Uri?) {
-        runCatching { descriptor.close() }
-        if (!success) runCatching { DocumentsContract.deleteDocument(resolver, documentUri) }
+        val closeError = runCatching { descriptor.close() }.exceptionOrNull()
+        val deleteError = if (success) null else runCatching {
+            DocumentsContract.deleteDocument(resolver, documentUri)
+        }.exceptionOrNull()
+        if (closeError != null) {
+            deleteError?.let(closeError::addSuppressed)
+            throw closeError
+        }
+        if (deleteError != null) throw deleteError
+    }
+
+    override fun quarantine(resolvedUri: Uri?): QuarantinedVideoLocation {
+        val closeError = runCatching { descriptor.close() }.exceptionOrNull()
+        val renamedUri = try {
+            DocumentsContract.renameDocument(resolver, documentUri, "$displayName.invalid")
+                ?: throw IOException("could not quarantine $displayName")
+        } catch (error: Throwable) {
+            closeError?.let(error::addSuppressed)
+            throw error
+        }
+        if (closeError != null) throw closeError
+        return QuarantinedVideoLocation(displayName, renamedUri, null)
     }
 
     companion object {
@@ -311,11 +374,17 @@ internal class DocumentTreeOutput private constructor(
             val folderUri = findOrCreateFolder(resolver, treeUri, rootUri, folderName)
             val documentUri = DocumentsContract.createDocument(resolver, folderUri, MIME_TYPE, displayName)
                 ?: throw IOException("could not create $displayName in $folderName")
-            val descriptor = resolver.openFileDescriptor(documentUri, "rw")
-                ?: run {
-                    runCatching { DocumentsContract.deleteDocument(resolver, documentUri) }
-                    throw IOException("could not open $displayName for writing")
+            val descriptor = try {
+                resolver.openFileDescriptor(documentUri, "rw")
+            } catch (error: Throwable) {
+                runCatching { DocumentsContract.deleteDocument(resolver, documentUri) }
+                    .exceptionOrNull()?.let(error::addSuppressed)
+                throw error
+            } ?: throw IOException("could not open $displayName for writing").also { error ->
+                if (!DocumentsContract.deleteDocument(resolver, documentUri)) {
+                    error.addSuppressed(IOException("could not roll back $displayName"))
                 }
+            }
             return DocumentTreeOutput(resolver, documentUri, descriptor)
         }
 
@@ -341,7 +410,7 @@ internal class DocumentTreeOutput private constructor(
                         return DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId)
                     }
                 }
-            }
+            } ?: throw IOException("document provider returned no cursor for $name")
             return DocumentsContract.createDocument(resolver, parentUri, MIME_TYPE_DIR, name)
                 ?: throw IOException("could not create folder $name")
         }

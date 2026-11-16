@@ -1,5 +1,6 @@
 package com.recordingcamera.core.zoom
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -23,6 +24,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal class ZoomDispatcher(
     private val scope: CoroutineScope,
     private val watchdogMillis: Long = DEFAULT_WATCHDOG_MILLIS,
+    private val onResult: (Float, Boolean) -> Unit = { _, _ -> },
     private val applyZoom: suspend (Float) -> Unit,
 ) {
     private val requests = Channel<Float>(Channel.CONFLATED)
@@ -34,6 +36,11 @@ internal class ZoomDispatcher(
     /** Number of values handed to [applyZoom]; exposed for diagnostics/tests. */
     @Volatile
     var appliedCount: Int = 0
+        private set
+
+    /** Number of hardware failures handled without terminating the worker. */
+    @Volatile
+    var failedCount: Int = 0
         private set
 
     /** Number of requests abandoned because the platform future hit the watchdog. */
@@ -56,14 +63,23 @@ internal class ZoomDispatcher(
     private suspend fun drain() {
         for (ratio in requests) {
             if (closed) return
-            val completed = withTimeoutOrNull(watchdogMillis) {
-                applyZoom(ratio)
-                true
-            } ?: false
-            if (completed) {
-                appliedCount++
-            } else {
-                timedOutCount++
+            try {
+                val completed = withTimeoutOrNull(watchdogMillis) {
+                    applyZoom(ratio)
+                    true
+                } ?: false
+                if (completed) {
+                    appliedCount++
+                    onResult(ratio, true)
+                } else {
+                    timedOutCount++
+                    onResult(ratio, false)
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Throwable) {
+                failedCount++
+                onResult(ratio, false)
             }
         }
     }

@@ -4,44 +4,57 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import androidx.camera.core.CameraControl
-import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.MeteringPointFactory
 import com.recordingcamera.core.FocusFailure
 import com.recordingcamera.core.FocusState
 import com.recordingcamera.core.internal.CoreStateSink
-import com.recordingcamera.core.util.onResult
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/**
- * Tap-to-focus with three independent completion signals:
- *
- *  1. the `startFocusAndMetering` future (`FocusMeteringResult.isFocusSuccessful`),
- *  2. the Camera2 AF state stream, which reports a failed lock much earlier than the future,
- *  3. a hard timeout, so a device that never answers cannot leave the UI spinning.
- *
- * Whichever signal arrives first wins; later signals from the same generation are ignored, and
- * signals from a superseded generation are dropped. That generation guard is what makes rapid
- * tapping safe.
- */
+/** Camera2 AF notifications are posted to the main-thread state machine with their generation. */
 internal class FocusController(
     private val scope: CoroutineScope,
     private val stateSink: CoreStateSink,
     private val timeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
+    private val operationsFactory: (CameraControl) -> FocusOperations = ::CameraXFocusOperations,
 ) {
     private val tracker = FocusAfTracker()
+    private val afStates = Channel<Long>(Channel.CONFLATED)
+    private val afWorker = scope.launch {
+        for (update in afStates) {
+            val attempt = (update ushr 32).toInt()
+            if (attempt != generation) continue
+            val afState = (update and AF_STATE_MASK).toInt()
+            if (!hasAfBaseline) {
+                hasAfBaseline = true
+                tracker.onAfState(afState)
+                continue
+            }
+            when (tracker.onAfState(afState)) {
+                FocusAfTracker.AfOutcome.LOCKED -> settle(attempt, FocusState.Focused)
+                FocusAfTracker.AfOutcome.NOT_FOCUSED ->
+                    settle(attempt, FocusState.Failed(FocusFailure.NOT_FOCUSED))
+                null -> Unit
+            }
+        }
+    }
 
-    private var control: CameraControl? = null
+    private var operations: FocusOperations? = null
     private var meteringFactory: MeteringPointFactory? = null
     private var generation: Int = 0
+    private var hasAfBaseline = false
+
+    @Volatile
+    private var callbackGeneration: Int = 0
     private var pending: CompletableDeferred<FocusState>? = null
     private var timeoutJob: Job? = null
+    private var closed = false
 
-    /** Camera2 session callback that feeds the AF tracker; installed on the preview use case. */
+    /** The Camera2 callback never touches tracker, pending, state or a hardware Future. */
     val captureCallback: CameraCaptureSession.CaptureCallback =
         object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(
@@ -50,127 +63,131 @@ internal class FocusController(
                 result: TotalCaptureResult,
             ) {
                 val afState = result.get(CaptureResult.CONTROL_AF_STATE) ?: return
-                when (tracker.onAfState(afState)) {
-                    FocusAfTracker.AfOutcome.LOCKED -> settle(generation, FocusState.Focused)
-                    FocusAfTracker.AfOutcome.NOT_FOCUSED ->
-                        settle(generation, FocusState.Failed(FocusFailure.NOT_FOCUSED))
-                    null -> Unit
-                }
+                postAfState(afState)
             }
         }
 
+    internal fun postAfState(afState: Int) {
+        if (closed) return
+        val update = (callbackGeneration.toLong() shl 32) or (afState.toLong() and AF_STATE_MASK)
+        afStates.trySend(update)
+    }
+
     fun attach(cameraControl: CameraControl?) {
-        control = cameraControl
-        generation++
-        pending?.complete(FocusState.Failed(FocusFailure.SUPERSEDED))
-        pending = null
-        timeoutJob?.cancel()
-        timeoutJob = null
-        tracker.reset()
+        attachOperations(cameraControl?.let(operationsFactory))
+    }
+
+    internal fun attachOperations(cameraOperations: FocusOperations?) {
+        operations = cameraOperations
+        hasAfBaseline = false
+        invalidate()
         stateSink.update { it.copy(focus = FocusState.Idle) }
     }
 
     fun detach() {
-        control = null
-        generation++
-        pending?.complete(FocusState.Failed(FocusFailure.SUPERSEDED))
-        pending = null
-        timeoutJob?.cancel()
-        timeoutJob = null
-        tracker.reset()
+        operations = null
+        hasAfBaseline = false
+        invalidate()
     }
 
-    /**
-     * Supplies the coordinate mapper for tap-to-focus. Apps pass
-     * `PreviewView.meteringPointFactory`; headless callers can pass a
-     * [androidx.camera.core.SurfaceOrientedMeteringPointFactory].
-     */
+    fun close() {
+        if (closed) return
+        detach()
+        closed = true
+        afStates.close()
+        afWorker.cancel()
+    }
+
+    /** Supplies the coordinate mapper; the CameraX gateway constructs the actual metering point. */
     fun setMeteringPointFactory(factory: MeteringPointFactory?) {
         meteringFactory = factory
     }
 
-    /** Cancels the current attempt; the state falls back to [FocusState.Idle]. */
     fun cancel() {
-        generation++
-        pending?.complete(FocusState.Failed(FocusFailure.SUPERSEDED))
-        pending = null
-        timeoutJob?.cancel()
-        timeoutJob = null
-        tracker.reset()
-        control?.cancelFocusAndMetering()?.onResult({}, {})
+        invalidate()
+        runCatching { operations?.cancel() }
         stateSink.update { it.copy(focus = FocusState.Idle) }
     }
 
-    /**
-     * Focuses at a point expressed in the coordinate system of the metering point factory (usually
-     * view pixels). Suspends until the attempt settles and returns its outcome.
-     */
+    /** Suspends until this generation settles; cancellation of the caller is propagated. */
     suspend fun focusAt(x: Float, y: Float, size: Float = 0f): FocusState {
-        val cameraControl = control ?: return FocusState.Failed(FocusFailure.UNSUPPORTED)
+        val cameraOperations = operations ?: return FocusState.Failed(FocusFailure.UNSUPPORTED)
         val factory = meteringFactory ?: return FocusState.Failed(FocusFailure.UNSUPPORTED)
+        if (closed) return FocusState.Failed(FocusFailure.SUPERSEDED)
 
-        val previous = pending
-        if (previous != null && !previous.isCompleted) {
-            previous.complete(FocusState.Failed(FocusFailure.SUPERSEDED))
-        }
+        pending?.complete(FocusState.Failed(FocusFailure.SUPERSEDED))
         val attempt = ++generation
+        callbackGeneration = attempt
         val deferred = CompletableDeferred<FocusState>()
         pending = deferred
         tracker.reset()
-
         stateSink.update { it.copy(focus = FocusState.Focusing) }
 
         timeoutJob?.cancel()
         timeoutJob = scope.launch {
             delay(timeoutMillis)
             settle(attempt, FocusState.Failed(FocusFailure.TIMEOUT))
+            if (attempt == generation) runCatching { cameraOperations.cancel() }
         }
 
-        // Reset any previous metering region first, then request the new one. The cancel is
-        // best-effort: startFocusAndMetering supersedes whatever is active anyway.
-        cameraControl.cancelFocusAndMetering().onResult({}, {})
+        runCatching { cameraOperations.cancel() }
+        try {
+            cameraOperations.start(
+                factory = factory,
+                x = x,
+                y = y,
+                size = size,
+                autoCancelMillis = FOCUS_AUTO_CANCEL_MILLIS,
+            ) { successful ->
+                scope.launch {
+                    settle(
+                        attempt,
+                        if (successful) FocusState.Focused else FocusState.Failed(FocusFailure.NOT_FOCUSED),
+                    )
+                }
+            }
+        } catch (cancellation: kotlinx.coroutines.CancellationException) {
+            settle(attempt, FocusState.Failed(FocusFailure.SUPERSEDED))
+            throw cancellation
+        } catch (error: Throwable) {
+            settle(attempt, FocusState.Failed(FocusFailure.NOT_FOCUSED))
+        }
 
-        val action = FocusMeteringAction.Builder(
-            factory.createPoint(x, y, size),
-            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
-        )
-            .setAutoCancelDuration(FOCUS_AUTO_CANCEL_SECONDS, TimeUnit.SECONDS)
-            .build()
+        try {
+            val outcome = deferred.await()
+            if (pending === deferred) pending = null
+            return outcome
+        } catch (cancellation: kotlinx.coroutines.CancellationException) {
+            if (pending === deferred && generation == attempt) {
+                invalidate()
+                runCatching { cameraOperations.cancel() }
+                stateSink.update { it.copy(focus = FocusState.Idle) }
+            }
+            throw cancellation
+        }
+    }
 
-        cameraControl.startFocusAndMetering(action).onResult(
-            { result ->
-                settle(
-                    attempt,
-                    if (result.isFocusSuccessful) {
-                        FocusState.Focused
-                    } else {
-                        FocusState.Failed(FocusFailure.NOT_FOCUSED)
-                    },
-                )
-            },
-            { settle(attempt, FocusState.Failed(FocusFailure.NOT_FOCUSED)) },
-        )
-
-        val outcome = deferred.await()
-        if (pending === deferred) pending = null
-        return outcome
+    private fun invalidate() {
+        callbackGeneration = ++generation
+        pending?.complete(FocusState.Failed(FocusFailure.SUPERSEDED))
+        pending = null
+        timeoutJob?.cancel()
+        timeoutJob = null
+        tracker.reset()
     }
 
     private fun settle(attempt: Int, state: FocusState) {
         if (attempt != generation) return
         val deferred = pending ?: return
-        if (deferred.isCompleted) return
+        if (!deferred.complete(state)) return
         timeoutJob?.cancel()
         timeoutJob = null
-        deferred.complete(state)
         stateSink.update { it.copy(focus = state) }
     }
 
     companion object {
-        /** Camera2 auto-cancels a metering region after a few seconds; match that window. */
-        const val FOCUS_AUTO_CANCEL_SECONDS: Long = 3L
-
-        /** Hard ceiling for one focus attempt. */
-        const val DEFAULT_TIMEOUT_MILLIS: Long = 2_500L
+        const val FOCUS_AUTO_CANCEL_MILLIS: Long = 5_000L
+        const val DEFAULT_TIMEOUT_MILLIS: Long = 6_000L
+        private const val AF_STATE_MASK = 0xffff_ffffL
     }
 }

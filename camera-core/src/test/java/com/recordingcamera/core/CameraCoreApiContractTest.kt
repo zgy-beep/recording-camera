@@ -1,5 +1,6 @@
 package com.recordingcamera.core
 
+import com.recordingcamera.core.storage.PhotoSink
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -24,6 +25,7 @@ class CameraCoreApiContractTest {
         assertTrue("switchLens", methods.any { it.name == "switchLens" })
         assertTrue("updateConfig", methods.any { it.name == "updateConfig" })
         assertTrue("close", has("close", 0))
+        assertTrue("closeAndAwait", methods.any { it.name == "closeAndAwait" })
     }
 
     @Test
@@ -40,6 +42,8 @@ class CameraCoreApiContractTest {
         assertTrue("stopRecording", has("stopRecording", 0))
         assertTrue("pauseRecording", has("pauseRecording", 0))
         assertTrue("resumeRecording", has("resumeRecording", 0))
+        assertTrue("listQuarantinedVideos", methods.any { it.name == "listQuarantinedVideos" })
+        assertTrue("deleteQuarantinedVideo", methods.any { it.name == "deleteQuarantinedVideo" })
     }
 
     @Test
@@ -102,30 +106,39 @@ class CameraCoreApiContractTest {
     }
 
     @Test
+    fun `photo sink recovery lookup keeps a compatible default`() {
+        val method = PhotoSink::class.java.methods.single {
+            it.name == "findExisting" && it.parameterTypes.size == 4
+        }
+
+        assertTrue(!java.lang.reflect.Modifier.isAbstract(method.modifiers))
+    }
+
+    @Test
     fun `errors stay exhaustive over recoverability`() {
         val samples = listOf(
-            CameraError.NotReady(),
-            CameraError.PermissionMissing(android.Manifest.permission.CAMERA),
-            CameraError.InUse(),
-            CameraError.Disconnected(),
-            CameraError.CameraUnavailable(CameraLens.BACK),
-            CameraError.BindFailed(1),
-            CameraError.SessionClosed(),
-            CameraError.CaptureFailed(),
-            CameraError.QueueSaturated(1, 1L),
-            CameraError.StorageFailed(null),
-            CameraError.StorageInsufficient(),
-            CameraError.RecordingFailed(),
-            CameraError.Timeout("bind", 10L),
-            CameraError.Unsupported("no torch"),
-            CameraError.InvalidState("closed"),
+            CameraError.NotReady() to true,
+            CameraError.PermissionMissing(android.Manifest.permission.CAMERA) to false,
+            CameraError.InUse() to true,
+            CameraError.Disconnected() to true,
+            CameraError.SessionLost(cameraStateErrorCode = 1) to true,
+            CameraError.CameraUnavailable(CameraLens.BACK) to false,
+            CameraError.BindFailed(1) to true,
+            CameraError.SessionClosed() to false,
+            CameraError.CaptureFailed() to true,
+            CameraError.QueueSaturated(1, 1L) to true,
+            CameraError.StorageFailed(null) to true,
+            CameraError.StorageUnavailable() to true,
+            CameraError.StorageInsufficient() to true,
+            CameraError.RecordingFailed() to true,
+            CameraError.Timeout("bind", 10L) to true,
+            CameraError.Unsupported("no torch") to false,
+            CameraError.InvalidState("closed") to false,
         )
 
-        samples.forEach { error ->
+        samples.forEach { (error, recoverable) ->
             assertTrue("${error::class.simpleName} must render a message", error.message!!.isNotBlank())
+            assertEquals("${error::class.simpleName} recoverability", recoverable, error.isRecoverable)
         }
-        assertTrue(CameraError.PermissionMissing("x").isRecoverable.not())
-        assertTrue(CameraError.InUse().isRecoverable)
-        assertTrue(CameraError.SessionClosed().isRecoverable.not())
     }
 }

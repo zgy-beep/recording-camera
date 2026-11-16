@@ -34,6 +34,24 @@ internal class DocumentTreePhotoSink(
         val resolver = context.contentResolver
         val (width, height) = MediaProbe.imageSize(source)
         val folder = findOrCreateFolder(resolver)
+        val folderId = DocumentsContract.getDocumentId(folder)
+        findChild(resolver, destination.treeUri, folderId, displayName, isDirectory = false)?.let { existing ->
+            val size = sourceLength(resolver, existing)
+            if (size != 0L) {
+                return@withContext SavedPhoto(
+                    uri = existing,
+                    displayName = displayName,
+                    sizeBytes = size.coerceAtLeast(0L),
+                    width = width,
+                    height = height,
+                    capturedAtMillis = capturedAtMillis,
+                    lens = lens,
+                )
+            }
+            if (!DocumentsContract.deleteDocument(resolver, existing)) {
+                throw IOException("could not remove incomplete $existing")
+            }
+        }
         val fileUri = DocumentsContract.createDocument(resolver, folder, MIME_TYPE, displayName)
             ?: throw CameraError.StorageFailed(displayName, IOException("createDocument returned null"))
 
@@ -53,6 +71,32 @@ internal class DocumentTreePhotoSink(
             sizeBytes = sourceLength(resolver, fileUri),
             width = width,
             height = height,
+            capturedAtMillis = capturedAtMillis,
+            lens = lens,
+        )
+    }
+
+    override suspend fun findExisting(
+        displayName: String,
+        lens: CameraLens,
+        capturedAtMillis: Long,
+    ): SavedPhoto? = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        val treeUri = destination.treeUri
+        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+        val folder = findChild(resolver, treeUri, rootId, destination.folderName, isDirectory = true)
+            ?: return@withContext null
+        val folderId = DocumentsContract.getDocumentId(folder)
+        val uri = findChild(resolver, treeUri, folderId, displayName, isDirectory = false)
+            ?: return@withContext null
+        val size = sourceLength(resolver, uri)
+        if (size == 0L) return@withContext null
+        SavedPhoto(
+            uri = uri,
+            displayName = displayName,
+            sizeBytes = size.coerceAtLeast(0L),
+            width = 0,
+            height = 0,
             capturedAtMillis = capturedAtMillis,
             lens = lens,
         )

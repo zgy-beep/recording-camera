@@ -1,6 +1,7 @@
 package com.recordingcamera.core.storage
 
 import android.content.Context
+import androidx.core.net.toUri
 import java.io.File
 
 /**
@@ -19,7 +20,7 @@ import java.io.File
  * can only damage the line being written, and a damaged line is skipped instead of taking the whole
  * journal with it.
  */
-internal class PendingPhotoJournal(private val file: File) {
+internal class PendingPhotoJournal(internal val file: File) {
 
     enum class Stage { CAPTURED, SAVING }
 
@@ -30,6 +31,8 @@ internal class PendingPhotoJournal(private val file: File) {
         val capturedAtMillis: Long,
         val lensName: String,
         val stage: Stage,
+        val destination: com.recordingcamera.core.MediaDestination? = null,
+        val attempts: Int = 0,
     )
 
     private val lock = Any()
@@ -117,20 +120,49 @@ internal class PendingPhotoJournal(private val file: File) {
         }
     }
 
-    private fun format(entry: Entry): String = listOf(
-        entry.id,
-        entry.stage.name,
-        escape(entry.temporaryPath),
-        escape(entry.displayName),
-        entry.capturedAtMillis.toString(),
-        entry.lensName,
-    ).joinToString(separator = "\t")
+    private fun format(entry: Entry): String {
+        val (kind, first, second) = when (val destination = entry.destination) {
+            com.recordingcamera.core.MediaDestination.AppPrivate -> Triple("A", "", "")
+            is com.recordingcamera.core.MediaDestination.Gallery ->
+                Triple("G", destination.relativePath, "")
+            is com.recordingcamera.core.MediaDestination.DocumentTree ->
+                Triple("D", destination.treeUri.toString(), destination.folderName)
+            null -> Triple("", "", "")
+        }
+        return listOf(
+            entry.id,
+            entry.stage.name,
+            escape(entry.temporaryPath),
+            escape(entry.displayName),
+            entry.capturedAtMillis.toString(),
+            entry.lensName,
+            entry.attempts.coerceAtLeast(0).toString(),
+            kind,
+            escape(first),
+            escape(second),
+        ).joinToString(separator = "\t")
+    }
 
     private fun parseLine(line: String): Entry? {
         val parts = line.split('\t')
         if (parts.size < 6) return null
         val stage = runCatching { Stage.valueOf(parts[1]) }.getOrNull() ?: return null
         val capturedAt = parts[4].toLongOrNull() ?: return null
+        val destination = when (parts.getOrNull(7)) {
+            "A" -> com.recordingcamera.core.MediaDestination.AppPrivate
+            "G" -> parts.getOrNull(8)?.let(::unescape)
+                ?.let(com.recordingcamera.core.MediaDestination::Gallery)
+            "D" -> {
+                val uri = parts.getOrNull(8)?.let(::unescape)
+                val folder = parts.getOrNull(9)?.let(::unescape)
+                if (uri != null && folder != null) {
+                    com.recordingcamera.core.MediaDestination.DocumentTree(uri.toUri(), folder)
+                } else {
+                    null
+                }
+            }
+            else -> null
+        }
         return Entry(
             id = parts[0],
             stage = stage,
@@ -138,6 +170,8 @@ internal class PendingPhotoJournal(private val file: File) {
             displayName = unescape(parts[3]),
             capturedAtMillis = capturedAt,
             lensName = parts[5],
+            destination = destination,
+            attempts = parts.getOrNull(6)?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
         )
     }
 
@@ -172,7 +206,14 @@ internal class PendingPhotoJournal(private val file: File) {
         /** Rewrite the table once dead rows outnumber live ones by this much. */
         private const val COMPACTION_SLACK = 8
 
-        fun create(context: Context): PendingPhotoJournal =
-            PendingPhotoJournal(File(context.filesDir, "camera-core/pending_photos.tsv"))
+        private val processJournals = mutableMapOf<String, PendingPhotoJournal>()
+
+        /** One in-process journal per pending store; the save queue, not CameraX, owns recovery. */
+        fun create(context: Context): PendingPhotoJournal {
+            val file = File(context.noBackupFilesDir, "camera-core/pending_photos.tsv")
+            return synchronized(processJournals) {
+                processJournals.getOrPut(file.absolutePath) { PendingPhotoJournal(file) }
+            }
+        }
     }
 }

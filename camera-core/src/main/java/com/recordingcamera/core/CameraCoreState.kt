@@ -10,8 +10,11 @@ enum class CameraStatus {
     /** CameraX binding in progress (initial open, lens switch or flash reconfigure). */
     OPENING,
 
-    /** Preview/photo/video use cases are bound and the core accepts requests. */
+    /** The current camera generation reports OPEN and the core accepts capture requests. */
     READY,
+
+    /** The camera was occupied, disconnected or closed unexpectedly; bounded recovery may follow. */
+    INTERRUPTED,
 
     /** Opening failed; see [CameraCoreState.error]. The core can still be retried with [CameraCore.open]. */
     FAILED,
@@ -51,8 +54,8 @@ sealed interface PhotoState {
     data object Idle : PhotoState
 
     /**
-     * @param pending captures currently being written by CameraX
-     * @param queued captures already written and waiting to be persisted by the storage sink
+     * @param pending journalled captures not completed yet, including saves awaiting retry
+     * @param queued accepted saves that are waiting for, or currently using, the storage sink
      */
     data class Busy(val pending: Int, val queued: Int) : PhotoState
 }
@@ -74,7 +77,7 @@ sealed interface VideoState {
 /** Auto-stop triggers reported by [CameraCoreEvent.VideoAutoStopped]. */
 enum class AutoStopReason { MAX_DURATION, MAX_FILE_SIZE }
 
-/** Immutable snapshot of everything a UI needs to render the camera. */
+/** Latest immutable, conflated state snapshot; it is not a durable artifact or error history. */
 data class CameraCoreState(
     val status: CameraStatus = CameraStatus.IDLE,
     val lens: CameraLens = CameraLens.BACK,
@@ -88,8 +91,11 @@ data class CameraCoreState(
     val activeExtension: ExtensionPreference? = null,
     val photo: PhotoState = PhotoState.Idle,
     val video: VideoState = VideoState.Idle,
+    /** Latest photo known to this core instance, including a recovered photo; null after restart. */
     val lastPhoto: SavedPhoto? = null,
+    /** Latest finalized video known to this core instance; null after restart. */
     val lastVideo: SavedVideo? = null,
+    /** Latest session or asynchronous media failure; not a durable error log. */
     val error: CameraError? = null,
 ) {
     val isReady: Boolean get() = status == CameraStatus.READY
@@ -138,14 +144,29 @@ data class SavedVideo(
     val savedAtMillis: Long,
 )
 
-/** One-shot notifications for things a state snapshot cannot express. */
+/** A rejected recording kept for explicit inspection or deletion, never a playable-media result. */
+data class QuarantinedVideo(
+    val id: String,
+    val displayName: String,
+    val uri: Uri?,
+    val file: java.io.File?,
+    val quarantinedAtMillis: Long,
+    val destination: MediaDestination,
+)
+
+/**
+ * Best-effort one-shot notifications; delivery is not replayed or guaranteed.
+ * Successful artifacts are persisted before their events are emitted.
+ */
 sealed interface CameraCoreEvent {
     data class PhotoSaved(val photo: SavedPhoto) : CameraCoreEvent
 
-    /** A still was captured but could not be persisted; [displayName] may be unknown. */
+    /** A still could not be persisted; [error] is also mirrored into [CameraCoreState.error]. */
     data class PhotoSaveFailed(val displayName: String?, val error: CameraError) : CameraCoreEvent
 
     data class VideoSaved(val video: SavedVideo) : CameraCoreEvent
+
+    /** A recording failed; [error] is also mirrored into [CameraCoreState.error]. */
     data class VideoFailed(val error: CameraError) : CameraCoreEvent
     data class VideoAutoStopped(val reason: AutoStopReason) : CameraCoreEvent
 

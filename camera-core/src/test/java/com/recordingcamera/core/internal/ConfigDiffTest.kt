@@ -18,8 +18,7 @@ class ConfigDiffTest {
     private val base = CameraCoreConfig()
 
     @Test
-    fun `flash mode and destination do not cost a rebind`() {
-        assertFalse(ConfigDiff.requiresRebind(base, base.copy(photo = base.photo.copy(flashMode = FlashMode.ON))))
+    fun `destinations and per recording limits do not cost a rebind`() {
         assertFalse(
             ConfigDiff.requiresRebind(
                 base,
@@ -32,7 +31,6 @@ class ConfigDiffTest {
                 base.copy(video = base.video.copy(destination = MediaDestination.Gallery("Movies/Other"))),
             ),
         )
-        assertFalse(ConfigDiff.requiresRebind(base, base.copy(video = base.video.copy(bitRate = 30_000_000))))
         assertFalse(ConfigDiff.requiresRebind(base, base.copy(video = base.video.copy(audioEnabled = false))))
         assertFalse(ConfigDiff.requiresRebind(base, base.copy(video = base.video.copy(maxDurationMillis = 5_000))))
     }
@@ -100,5 +98,25 @@ class ConfigDiffTest {
     fun `the bind set itself rebinds`() {
         assertTrue(ConfigDiff.requiresRebind(base, base.copy(bindVideoUseCase = false)))
         assertTrue(ConfigDiff.requiresRebind(base, base.copy(keepAnalysisStreamForAutofocus = false)))
+    }
+
+    @Test
+    fun `encoder bit rate rebuilds the recorder`() {
+        assertTrue(ConfigDiff.requiresRebind(base, base.copy(video = base.video.copy(bitRate = 30_000_000))))
+    }
+
+    @Test
+    fun `standard flash changes rebuild the zsl profile but extension changes stay live`() {
+        val flash = base.copy(photo = base.photo.copy(flashMode = FlashMode.ON))
+        assertTrue(ConfigDiff.requiresRebind(base, flash))
+        assertFalse(ConfigDiff.requiresRebind(
+            base.copy(extension = ExtensionPreference.NIGHT),
+            flash.copy(extension = ExtensionPreference.NIGHT),
+        ))
+    }
+
+    @Test
+    fun `rotation sources stay live applicable`() {
+        assertFalse(ConfigDiff.requiresRebind(base, base.copy(rotationSource = { android.view.Surface.ROTATION_90 })))
     }
 }

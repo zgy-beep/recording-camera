@@ -42,6 +42,26 @@ internal class InternalPhotoSink(private val context: Context) : PhotoSink {
         )
     }
 
+    override suspend fun findExisting(
+        displayName: String,
+        lens: CameraLens,
+        capturedAtMillis: Long,
+    ): SavedPhoto? = withContext(Dispatchers.IO) {
+        val target = File(File(context.filesDir, "photos"), displayName)
+        if (!target.isFile || target.length() <= 0L) return@withContext null
+        val (width, height) = MediaProbe.imageSize(target)
+        SavedPhoto(
+            uri = fileUri(target),
+            displayName = displayName,
+            sizeBytes = target.length(),
+            width = width,
+            height = height,
+            capturedAtMillis = capturedAtMillis,
+            lens = lens,
+            file = target,
+        )
+    }
+
     override suspend fun discard(photo: SavedPhoto) {
         withContext(Dispatchers.IO) {
             photo.file?.delete()
@@ -78,6 +98,58 @@ internal class GalleryPhotoSink(
         }
     }
 
+    override suspend fun findExisting(
+        displayName: String,
+        lens: CameraLens,
+        capturedAtMillis: Long,
+    ): SavedPhoto? = withContext(Dispatchers.IO) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val target = File(File(Environment.getExternalStorageDirectory(), relativePath), displayName)
+            if (!target.isFile || target.length() <= 0L) return@withContext null
+            val (width, height) = MediaProbe.imageSize(target)
+            return@withContext SavedPhoto(
+                uri = fileUri(target),
+                displayName = displayName,
+                sizeBytes = target.length(),
+                width = width,
+                height = height,
+                capturedAtMillis = capturedAtMillis,
+                lens = lens,
+                file = target,
+            )
+        }
+
+        val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val projection = arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.SIZE,
+            MediaStore.Images.Media.WIDTH,
+            MediaStore.Images.Media.HEIGHT,
+        )
+        context.contentResolver.query(
+            collection,
+            projection,
+            "${MediaStore.Images.Media.DISPLAY_NAME} = ? AND ${MediaStore.Images.Media.IS_PENDING} = 0",
+            arrayOf(displayName),
+            null,
+        )?.use { cursor ->
+            if (!cursor.moveToFirst()) return@withContext null
+            val size = cursor.getLong(1)
+            if (size <= 0L) return@withContext null
+            return@withContext SavedPhoto(
+                uri = ContentUris.withAppendedId(collection, cursor.getLong(0)),
+                displayName = displayName,
+                sizeBytes = size,
+                width = cursor.getInt(2),
+                height = cursor.getInt(3),
+                capturedAtMillis = capturedAtMillis,
+                lens = lens,
+            )
+        }
+        null
+    }
+
+    @Suppress("DEPRECATION")
     private fun storeViaMediaStore(
         source: File,
         displayName: String,
@@ -95,6 +167,11 @@ internal class GalleryPhotoSink(
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        resolver.delete(
+            collection,
+            "${MediaStore.Images.Media.DISPLAY_NAME} = ? AND ${MediaStore.Images.Media.IS_PENDING} = 1",
+            arrayOf(displayName),
+        )
         val uri = resolver.insert(collection, values)
             ?: throw CameraError.StorageFailed(displayName, IOException("MediaStore insert returned null"))
 
@@ -106,7 +183,9 @@ internal class GalleryPhotoSink(
             val published = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
-            resolver.update(uri, published, null, null)
+            if (resolver.update(uri, published, null, null) != 1) {
+                throw IOException("could not publish $uri")
+            }
             source.delete()
         } catch (error: Throwable) {
             // Roll the pending row back: a half written pending entry would be invisible forever.

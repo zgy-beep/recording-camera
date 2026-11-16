@@ -31,7 +31,11 @@ internal class ZoomController(
     watchdogMillis: Long = ZoomDispatcher.DEFAULT_WATCHDOG_MILLIS,
 ) {
     private val model = SmoothZoom()
-    private val dispatcher = ZoomDispatcher(scope, watchdogMillis) { ratio -> applyToCamera(ratio) }
+    private val dispatcher = ZoomDispatcher(
+        scope = scope,
+        watchdogMillis = watchdogMillis,
+        onResult = ::onHardwareResult,
+    ) { ratio -> applyToCamera(ratio) }
 
     private var control: CameraControl? = null
     private var ticker: Job? = null
@@ -72,6 +76,7 @@ internal class ZoomController(
         ticker?.cancel()
         ticker = null
         control = null
+        submittedRatio = Float.NaN
         model.cancelAnimation()
     }
 
@@ -141,8 +146,11 @@ internal class ZoomController(
 
     private fun submit(value: Float, force: Boolean) {
         if (!force && !submittedRatio.isNaN() && abs(value - submittedRatio) < submitEpsilon) return
-        submittedRatio = value
         dispatcher.submit(value)
+    }
+
+    private fun onHardwareResult(ratio: Float, success: Boolean) {
+        submittedRatio = if (success && control != null) ratio else Float.NaN
     }
 
     private suspend fun applyToCamera(ratio: Float) {

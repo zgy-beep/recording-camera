@@ -29,13 +29,17 @@ sealed class CameraError(message: String, cause: Throwable? = null) : Exception(
     class StorageInsufficient(val displayName: String? = null, cause: Throwable? = null) :
         CameraError("not enough space to store ${displayName ?: "media"}", cause)
 
-    /** No camera exists for the requested lens facing. */
+    /** The requested camera is absent or disabled by system policy. */
     class CameraUnavailable(val lens: CameraLens, cause: Throwable? = null) :
         CameraError("no camera available for lens ${lens.name}", cause)
 
     /** CameraX refused every use-case combination we tried. */
     class BindFailed(val attempts: Int, cause: Throwable? = null) :
         CameraError("camera binding failed after $attempts attempt(s)", cause)
+
+    /** A bound camera session failed or was closed unexpectedly and may be rebound. */
+    class SessionLost(val cameraStateErrorCode: Int? = null, cause: Throwable? = null) :
+        CameraError("camera session was lost${cameraStateErrorCode?.let { " (state error $it)" } ?: ""}", cause)
 
     /** The session was closed and cannot serve requests anymore. */
     class SessionClosed : CameraError("camera session is closed")
@@ -47,6 +51,10 @@ sealed class CameraError(message: String, cause: Throwable? = null) : Exception(
     /** Too many stills are pending or their combined size exceeds the configured budget. */
     class QueueSaturated(val pending: Int, val bytes: Long) :
         CameraError("still capture queue is saturated ($pending pending, $bytes bytes)")
+
+    /** The destination was unmounted, disconnected, or is read-only. */
+    class StorageUnavailable(val displayName: String? = null, cause: Throwable? = null) :
+        CameraError("storage is unavailable for ${displayName ?: "media"}", cause)
 
     /** Writing to the configured destination failed. */
     class StorageFailed(val displayName: String?, cause: Throwable? = null) :
@@ -82,11 +90,13 @@ val CameraError.isRecoverable: Boolean
         is CameraError.NotReady,
         is CameraError.InUse,
         is CameraError.Disconnected,
+        is CameraError.SessionLost,
         is CameraError.BindFailed,
         is CameraError.CaptureFailed,
         is CameraError.RecordingFailed,
         is CameraError.QueueSaturated,
         is CameraError.StorageFailed,
+        is CameraError.StorageUnavailable,
         is CameraError.StorageInsufficient,
         is CameraError.Timeout,
         -> true
