@@ -12,9 +12,9 @@
 | --- | --- |
 | 拍照服务与录像服务各自绑定相机，模式切换整轮重绑 | 单个 `CameraCore` 会话同时绑定 Preview + ImageCapture + VideoCapture，变焦/对焦/手电只有一份所有权 |
 | 变焦用 32 ms 时间戳队列，可能出现“上一帧未完成即丢弃下一帧” | `Channel(CONFLATED)` + 单次在途 `setZoomRatio` + 150 ms 看门狗，结构上就是 latest-wins，硬件卡顿不会拖死 ticker |
-| 对焦成功/失败靠回调 + 分散的 generation 变量 | 统一 `FocusController`，`StateFlow<FocusState>`，含 AF_STATE 扫描态校验（拒绝陈旧锁焦）与 2.5 s 超时 |
+| 对焦成功/失败靠回调 + 分散的 generation 变量 | 统一 `FocusController`，`StateFlow<FocusState>`，AF 回调合流到主线程，CameraX 5 s 自动取消 + 本地 6 s 超时 |
 | 状态是若干可变字段 + 全量 `publish()` | 单一不可变 `CameraCoreState`，变焦只做窄更新，避免无谓重组 |
-| 错误是字符串消息 | `sealed class CameraError`，12 种可判别的失败原因 |
+| 错误是字符串消息 | `sealed class CameraError`，17 种可判别的失败原因 |
 | 存储散落在 Helper 中 | `PhotoSink` 抽象 + 持久化日志（拍摄前落盘记录），进程被杀后可恢复 |
 | 录像状态由服务内散落字段维护 | `VideoRecordingController` 状态机 Idle → Preparing → Recording ⇄ Paused → Finalizing，含时长/文件上限自动停止与 15 s 收尾看门狗 |
 
@@ -70,12 +70,12 @@ core.setMeteringPointFactory(previewView.meteringPointFactory)
 
 core.capture()                                  // 拍照
 core.startRecording()                           // 开始录像
-core.stopRecording()                            // 停止并等待 VideoSaved
+core.stopRecording()                            // 请求收尾；结果见 state / events
 
 core.setZoomRatio(2.0f)                         // 绝对倍率：立即生效
 core.zoomBy(1.1f)                               // 双指相对：16 ms ticker 缓动
 core.focusAt(x, y)                              // 挂起，返回 FocusState
-core.setFlashMode(FlashMode.AUTO)               // 不重绑，直接生效
+core.setFlashMode(FlashMode.AUTO)               // 标准管线异步重绑，结果看 state
 core.setTorch(true)
 ```
 
@@ -101,17 +101,28 @@ class CameraService : Service() {
 
 | 分类 | 成员 |
 | --- | --- |
-| 会话 | `open(config)`、`switchLens(lens)`、`updateConfig(config)`、`close()`、`updateRotation()`、`config` |
+| 会话 | `open(config)`、`switchLens(lens)`、`updateConfig(config)`、`close()`、`suspend closeAndAwait(timeout)`、`updateRotation()`、`config` |
 | 预览 | `setPreviewSurfaceProvider(SurfaceProvider?)` |
 | 拍照 | `capture()`、`pendingPhotos`、`retryFailedPhotoSaves()`、`setFlashMode()` |
-| 录像 | `startRecording()`、`stopRecording()`、`pauseRecording()`、`resumeRecording()` |
+| 录像 | `startRecording()`、`stopRecording()`、`pauseRecording()`、`resumeRecording()`、`suspend listQuarantinedVideos()`、`suspend deleteQuarantinedVideo(id)` |
 | 变焦 | `setZoomRatio()`、`setZoomFraction(0..1)`、`zoomBy()`、`stepZoom()`、`cancelZoomAnimation()` |
 | 对焦 | `setMeteringPointFactory()`、`suspend focusAt(x, y, size)`、`cancelFocus()` |
 | 手电 | `setTorch(enabled): Result<Unit>`、`torchAvailable` |
 | 观测 | `state: StateFlow<CameraCoreState>`、`events: SharedFlow<CameraCoreEvent>`；派生 `state.linearZoom`、`state.canCapturePhoto`、`state.isFinalizing` |
 | 静态助手 | `CameraCore.requiredPermissions()`、`missingPermissions(context)`、`isSupported(context, lens)` |
 
-`updateConfig(config)` 会先比对重绑需求（`ConfigDiff`）：只改目的地、闪光、码率、音量、时长上限时就地生效、预览不中断；改镜头、扩展、画质档、宽高比、防抖、帧率、在途配额则走一次 `open()` 重绑，录像进行中调用会返回 `InvalidState` 而不是把录像打断。
+`updateConfig(config)` 会先比对重绑需求（`ConfigDiff`）：目的地、前后摄镜像、录音开关、录像时长/文件上限等可在下一次操作中生效；`rotationSource` 会替换活动来源并更新 Preview/ImageCapture，未录像时也更新 VideoCapture。镜头、扩展、标准管线闪光、录像码率、画质档、宽高比、防抖、帧率和在途配额需要重绑；录像进行中请求重绑会返回 `InvalidState`，不会打断当前文件。
+
+`setFlashMode()` 在标准管线通过会话串行化**异步重绑**以重新计算 capture mode/ZSL，扩展管线保持厂商闪光策略；它没有“已完成”返回值，应观察 `state` 判断结果。`startRecording()` 返回成功只表示请求已进入异步 `Preparing`，不表示 CameraX 已发出 `Start`，也不表示文件已保存；启动失败和 Finalize 结果通过 `state` / `events` 获取。SAF 输出分配默认有 10 s 软超时，阻塞的同步 Provider 调用可能迟到返回，核心随后回滚或隔离该输出。
+
+同步 `close()` 只非阻塞发起关闭，已接受的照片和录像继续在后台收尾；宿主不能在调用后立即销毁自己的事件订阅或存储依赖。需要等待退出时，在宿主管控的协程中调用 `closeAndAwait(timeoutMillis = 10_000)`：它用**一个总时间预算**等待已接受拍照的传感器回调、照片保存队列排空和录像 Finalize，完成返回 `true`，超时返回 `false` 并强制清理，未完成照片仍保留 journal/temp 供新 `CameraCore` 恢复。重绑解绑旧 UseCase 前同样先等待传感器回调，但不关闭跨重绑存活的保存队列。重复关闭共享同一关闭操作；调用方协程取消不会取消该操作。`timeoutMillis` 不能为负数。
+
+### 状态、事件与成品记录
+
+- `state` 是可合并的最新状态，仅在当前 `CameraCore` 实例存活。`lastPhoto` / `lastVideo` 只是最近成品投影，重启后为 `null`，不是完整媒体历史；`error` 保留最近会话或异步拍照/录像失败，也不是错误日志。
+- `events` 是 `replay = 0`、缓冲 32 条、`DROP_OLDEST` 的即时 `SharedFlow`。无订阅者时事件不保留，慢订阅者可能丢失旧事件；不得把它当作可靠任务队列或 exactly-once 通知。
+- 成品在 `PhotoSaved` / `RecoveredPhoto` / `VideoSaved` 发出前已经写入目标。照片 journal 只记录未完成任务，成功后移除；核心**不提供完整成品目录或默认持久 outbox**。
+- 需要完整历史的宿主应持久化收到的 `SavedPhoto` / `SavedVideo`，并在启动或重新订阅时查询自己的索引或目标存储。进程重启后创建新 `CameraCore` 并 `open()` 恢复未完成任务，不能等待旧事件重放。
 
 ### Java 互操作
 
@@ -127,15 +138,23 @@ MediaDestination.DocumentTree(treeUri, "MyCam")          // SAF 目录，任意 
 
 ### 错误
 
-`CameraError` 子类：`NotReady`、`PermissionMissing`、`InUse`、`Disconnected`、`CameraUnavailable`、`BindFailed`、`SessionClosed`、`CaptureFailed`、`QueueSaturated`、`StorageFailed`、`StorageInsufficient`、`RecordingFailed`、`Timeout`、`Unsupported`、`InvalidState`。全部可 `when` 分支，不做字符串匹配；`error.isRecoverable` 直接回答“重试有没有意义”（`PermissionMissing`、`SessionClosed`、`CameraUnavailable`、`InvalidState` 为 `false`，其余为 `true`）。`setTorch` 现在返回 `Result<Unit>`：`NotReady`（无会话）与 `Unsupported`（无闪光灯）在这里当场返回，而不是静默忽略。
+`CameraError` 子类：`NotReady`、`PermissionMissing`、`InUse`、`Disconnected`、`CameraUnavailable`、`BindFailed`、`SessionLost`、`SessionClosed`、`CaptureFailed`、`QueueSaturated`、`StorageFailed`、`StorageUnavailable`、`StorageInsufficient`、`RecordingFailed`、`Timeout`、`Unsupported`、`InvalidState`。全部可 `when` 分支，不做字符串匹配；`error.isRecoverable` 直接回答“重试有没有意义”（`PermissionMissing`、`SessionClosed`、`CameraUnavailable`、`Unsupported`、`InvalidState` 为 `false`，其余为 `true`）。`setTorch` 返回 `Result<Unit>`：`NotReady`（无 READY 会话）与 `Unsupported`（无闪光灯）在这里当场返回，而不是静默忽略；返回值表示已提交请求，实际结果随后反映到 `state.torchEnabled`。
+
+隔离残片不会发送 `VideoSaved`。宿主可用 `listQuarantinedVideos()` 读取 `noBackupFilesDir` 中的持久索引，再用 `deleteQuarantinedVideo(id)` 显式删除；删除失败返回错误并保留记录。MediaStore 残片继续保持 pending，不能当正常成品展示。
+
+**兼容性提示**：`CameraStatus.INTERRUPTED`、`CameraError.SessionLost` 和 `CameraError.StorageUnavailable` 是新增公开分支，宿主的 exhaustive `when` 需要补齐，属于 MAJOR 级源码兼容影响。`closeAndAwait()`、带默认实现的 `PhotoSink.findExisting()`、隔离查询/删除 API 为向后兼容新增能力，既有 JVM 方法签名未改变；新照片显示名包含完整 capture UUID。`startRecording()` 的“已接受而非已完成”时序与标准管线 `setFlashMode()` 的异步重绑属于可观察行为变化，宿主不得依赖旧的同步时序。`state.error` 保留最近会话或异步媒体失败，不是完整错误日志。项目尚未声明对外发布版本，不自行指定版本号。
 
 ## 内建稳健性
 
+- **真实会话状态**：`open()` 只有在当前代次收到 CameraX `CameraState.OPEN` 后才成功返回；绑定返回本身不等于 READY。`open/switchLens/updateConfig` 串行执行，同步 `close()` 使当前代次立即失效。
+- **中断与有限恢复**：相机被抢占、意外断开或发生运行期错误时进入 `INTERRUPTED`；可恢复错误按 250/500/1000 ms 最多重绑 3 次。旧会话回调不能覆盖新会话，权限缺失和设备禁用不自动重试。
+- **超时边界**：provider 与 OPEN 等待使用 `openTimeoutMillis`；同步 `bindToLifecycle` 不能被硬取消，迟到结果由代次检查和清理隔离。`close()` 保持非阻塞。
 - **绑定降级链**：`Preview+Capture+Video+Analysis` → 去 Analysis → 去 Video → 默认预览分辨率，四步全失败才报 `BindFailed`。
-- **拍摄配额**：默认 8 张 / 128 MiB 在途，超限立即拒绝并报 `QueueSaturated`（快门不会被无声丢弃）。
-- **崩溃恢复**：拍照前把待处理记录写入 `filesDir/camera-core/pending_photos.tsv`，下次 `open()` 自动重投递并发布 `RecoveredPhoto`；索引损坏时自动丢弃而不是卡死。
-- **保存串行化**：单 worker 消费保存队列，MediaStore 慢提交不会打乱顺序；`close()` 只停止接单，已入队照片仍会写完。
-- **录像收尾**：`Finalize` 事件 15 s 未到达则强制回到 `Idle` 并报 `Timeout`，避免服务卡在 `Finalizing`。
+- **拍摄配额**：默认 8 张 / 128 MiB 在途，包含等待手动重试的失败任务；超限立即拒绝并报 `QueueSaturated`（快门不会被无声丢弃）。
+- **崩溃恢复**：新任务先写入 `noBackupFilesDir/camera-core/pending_photos.tsv` 再拍，显示名包含稳定 UUID，journal 保存原目的地和尝试次数；下次 `open()` 先按稳定 ID 查询已发布成品，未发布才重投并发布 `RecoveredPhoto`。旧 `filesDir` 记录会迁移，无法读取的 journal 不会阻塞新拍摄。这是至少一次处理 + 持久化去重，不承诺跨进程 exactly-once。
+- **有界保存与重试**：每个 `CameraCore` 的保存队列跨重绑存活，`ArrayDeque` + 单 worker 串行保存；失败任务保留证据并占用配额，由 `retryFailedPhotoSaves()` 手动重试，最多保存 3 次。`close()` 只停止接单并后台 draining，`closeAndAwait()` 提供带总超时的有序关闭。
+- **录像收尾**：主动停止、Finalize、看门狗和关闭共用幂等收尾；每次录制按 generation 隔离迟到事件。Finalize 15 s 未到达会关闭 recording、隔离输出并报 `Timeout`，之后可以再次录像。
+- **残片保护**：发布前用 `MediaExtractor` 验证视频轨道；不可播放文件进入隔离，不发送 `VideoSaved`。达到时长/文件上限或满盘不会直接删除已验证素材。
 - **变焦幂等**：绝对输入立即 `snapTo`，相对输入累加后缓动；镜头切换前记录倍率，重绑后自动恢复并夹到新范围。
 - **对焦防陈旧**：只有出现过扫描态（PASSIVE/ACTIVE_SCAN）或状态发生变化后的 `FOCUSED_LOCKED` 才算成功，恒定焦点算法不会误报。
 
@@ -143,11 +162,22 @@ MediaDestination.DocumentTree(treeUri, "MyCam")          // SAF 目录，任意 
 
 ```bash
 export JAVA_HOME="C:/Program Files/Microsoft/jdk-17.0.20.101-hotspot"
+./scripts/verify-p0.sh jvm
+# 等价的原始 Gradle 门槛：
 ./gradlew :camera-core:assembleDebug :camera-core:testDebugUnitTest :camera-core:lintDebug
+./gradlew :camera-core:assembleRelease
+
+# 有已授权实体机或模拟器时执行冒烟、MediaStore、50 次拍照跨重绑；长跑默认跳过。
+./scripts/verify-p0.sh device
+# 显式选择 2 小时开发阻断或 8 小时发布耐久，确保设备供电且空间足够。
+./scripts/verify-p0.sh soak 7200
+./scripts/verify-p0.sh soak 28800
 ```
 
-当前状态：**BUILD SUCCESSFUL**，92 个 JVM 单测全绿，lint 0 error。
-纯 Kotlin 逻辑（缩放、配额、JPEG 策略、目标尺寸、防抖策略、命名、日志、配置差量、变焦映射）不依赖 Android，全部可单测；公开签名由反射契约测试锁定。
+设备脚本在 `adb get-state` 失败时立即停止。adb 不在 PATH 时，用 `ADB=/path/to/adb` 指定；多设备环境使用 `ANDROID_SERIAL`。报告位于 `camera-core/build/reports` 和 `camera-core/build/outputs/androidTest-results`。测试只清理自己生成的文件/媒体行，耐久每段校验后删除该段并记录实际分辨率、帧率和 fd。8 小时 FHD/20 Mbps 基线累计写入约 72 GB（不是同时占用），不包含音频和容器开销；请求画质不等于设备实际输出。
+
+2026-11-16 实际验证：**151 个 JVM 单测通过（0 失败、0 跳过）**，lint 0 error、14 warning；`assembleDebug`、`assembleRelease` 通过。Pixel9_API36（API 36）模拟器已执行全部 6 个设备测试场景：私有录像和 MediaStore 录像均完成真实 `MediaExtractor` 可播放性检查，MediaStore 非 pending、非空，私有残片可跨 Core 恢复；50 张照片跨 10 次重绑无重复、无失败，拍照后 `closeAndAwait()` 等待保存完成。额外连续三轮 50 张／10 次重绑专项也通过。
+65 秒短耐久完成 3 段录像并逐段验证、删除，fd 样本为 158→156→155。两小时耐久的前 3 段样本为 720×1280（HD 竖幅）、帧率标记 29–30；测试请求 FHD/30，不把请求值当成实际成片配置。**两小时全程、8 小时耐久和实体机验收尚未完成，P0 不能据此视为发布验收完成。**JVM/fake 本身不证明真实 CameraX、MediaStore/SAF 或设备行为；模拟器测试也不覆盖厂商 3A、真实 SAF 授权撤销、无响应 Provider、存储拔出、进程死亡/断电、相机抢占和中低端/高端实体机性能。
 
 ## 已知限制
 

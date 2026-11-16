@@ -2,27 +2,32 @@
 
 > 范围：`camera-core` 库内核。**不含任何 UI 设计**（`PreviewView` 由宿主提供，本库只提供能力）。
 > 依据：源码逐行审计（CameraX 1.5.3 实际字节码核对）+ 官方 1.6/1.7 release notes + 同类优秀项目实现。
-> 所有结论都带 `文件:行号`，未标注"真机待测"的均为代码事实。
+> 证据说明：未标“已完成”的 `文件:行号` 是初始审计快照，不能当作当前源码位置；已完成条目单独标记，当前能力与执行顺序以 `docs/CAMERA-CORE-QUALITY-PERFORMANCE-REPORT.md` 为准。固定毫秒均为未实测估算，不是收益承诺。
 
 ---
 
 ## 0. 一句话结论
 
 内核的**架构选择是对的**（单会话多 use case、串行保存队列、先记账再拍、防抖包络），比 Alibi 上游"每切模式整轮重绑"领先一个档次；
-真正的欠账集中在五处：**① 相机生命周期完全没观测、② 若干失败路径没有清场（会越用越坏）、③ 录像的"失败语义"整体是反的——`hasError()` 即删文件、`Finalize` 不是唯一出口、`close()` 直接丢 output、没有 `moov`/分段兜底、④ 打开/快门关键路径上有 3 段可白拿的延迟、⑤ 没有用上 CameraX 1.6 起才有的兜底能力（Media3 muxer / Feature Group / CameraPipe）**。
+初始审计的欠账集中在五处：**① 相机生命周期完全没观测、② 若干失败路径没有清场（会越用越坏）、③ 录像的"失败语义"整体是反的——`hasError()` 即删文件、`Finalize` 不是唯一出口、`close()` 直接丢 output、没有 `moov`/分段兜底、④ 打开/快门关键路径上有 3 段可白拿的延迟、⑤ 没有用上 CameraX 1.6 起才有的兜底能力（Media3 muxer / Feature Group / CameraPipe）**。
+
+2026-11-04 进度：A1 的真实会话状态、串行化与有限恢复，A4 的录像幂等收尾、残片验证和错误分类，A5/A6 的照片保存队列、持久去重与孤儿清理，以及 S3 的关闭解绑已有核心实现与 JVM 回归。
+2026-11-05 进度：报告 §2.4 已明确成品事实来源、最新状态投影与 best-effort 事件契约，异步媒体失败同步反映到 `state.error`；没有引入默认持久 outbox。
+2026-11-06 进度：报告 §2.1、§2.5–§2.7 的配置生效点、异步录像输出分配、存储错误/隔离恢复索引及变焦/对焦异常边界已有核心实现与 JVM 回归；新增可执行设备测试和 `scripts/verify-p0.sh`。
+2026-11-16 进度：151 个 JVM 单测、lint、Debug/Release 通过。Pixel9_API36 模拟器已完成真实私有/MediaStore 录像及可播放性、私有残片恢复、拍照后有序关闭、50 张／10 次重绑和 65 秒／3 段短耐久；额外连续三轮拍照重绑专项通过。设备实测还修复了 CameraX 重放旧会话状态造成的提前 READY/错误断连，并在重绑和有序关闭中等待已接受的传感器回调。模拟器结果不替代实体机、真实故障注入及发布耐久验收。
 
 按本文 M0→M4 顺序推进，预期可以拿到：
 
-| 指标 | 现状（估算） | 目标 | 主要来源 |
+| 指标 / 场景 | 初始审计（未实测估算或旧行为） | 目标 | 主要来源 |
 |---|---|---|---|
 | `open()` → `READY` p50（冷启） | 575–1770 ms | 100–300 ms | 预热 + 扩展惰性化 + 能力缓存（B1/B2/B4） |
 | `open()` → `READY` p50（切镜头/重绑） | 375–1330 ms | 50–200 ms | 去掉 `unbindAll`（B3） |
 | 快门 → 有视觉反馈 p95 | 500–2000 ms | ≤150 ms | postview + MediaStore 直写 + journal 移出主线程（B7/B8/B9） |
 | 连续录像 2 h | 进程被杀/断电后 MP4 可能不可播 | 可播（或可恢复） | CameraX 1.6 Media3 muxer（C1） |
-| 被其他 App 抢占相机 | 永久卡在 `READY` | 自动恢复或明确 `INTERRUPTED` | `CameraState` 观测（A1） |
+| 被其他 App 抢占相机 | 原实现永久卡在 `READY`；当前已有 `INTERRUPTED` 和有限恢复，真机待验收 | 可观测中断 + 有限恢复 | `CameraState` 观测（A1） |
 | 连拍 100 张 + 中途 rebind | 可能出现重复照片 / 孤儿 `.part` | 0 重复、0 孤儿 | journal 所有权 + part GC（A3/A4） |
 | 开了防抖的中低端机 | 「预览正常，但 `startRecording` 永远 `NotReady`」（能力"或"合并导致 bind 抛错后被降级链吃掉） | 一次 bind 成功或明确报 `StabilizationDegraded` | S13/S16/S17 + C2 |
-| 磁盘写满 | 删除唯一有效素材（`ERROR_INSUFFICIENT_STORAGE` 被 `hasError()` 判为失败） | 保留文件 + `VideoPartialSaved(StorageFull)` | A4 ④ |
+| 磁盘写满 | 原实现可能删除唯一有效素材；当前按错误码分类且不删除已验证素材 | 保留已验证素材 + `StorageInsufficient`；不新增 `VideoPartialSaved` | A4 |
 
 ---
 
@@ -44,81 +49,53 @@
 
 **这 6 组改动大多在 10 行以内（A4 会牵出录像收尾的统一改造），但分别对应"进程崩溃""永久卡死""越用越坏""满盘删素材"四类事故，应当先合并。**
 
-### A1 订阅 `CameraState`，`READY` 只在 `OPEN` 后置位
+### A1 订阅 `CameraState`，`READY` 只在 `OPEN` 后置位（核心改造已落地，真机待验收）
 
-- **证据**：全库 `grep cameraState` 0 命中；`CameraCore.kt:284-295` 在 `bindToLifecycle` 返回后直接置 `READY`，而 CameraX 此时通常还是 `PENDING_OPEN/OPENING`；`CameraCore.kt:348` 只看 `status == READY` 就放行拍照。
-- **机制**：被其他 App 抢占、系统回收、`ERROR_CAMERA_IN_USE` 时设备已 `CLOSED`，但库内状态永久 `READY`：`capture()` 继续走死管线，宿主只看到"拍照失败"，画面冻结却显示正常。
-- **改法**：
+- **已完成**：`CameraStateMonitor` 只接受当前 generation 的真实 `OPEN`；`open()` 等待该状态后才成功返回。中断进入 `CameraStatus.INTERRUPTED`，按错误区分 `InUse`、`Disconnected`、`CameraUnavailable` 与 `SessionLost`。
+- **已完成**：`CameraSessionGate` 串行执行打开、切镜头和配置重绑；`close()` 同步失效当前代次。重绑、失败和关闭移除 observer，旧 OPEN 不会直接恢复 READY。
+- **已完成**：可恢复错误按 250/500/1000 ms 最多重试 3 次；宿主主动操作取消自动恢复。provider/OPEN 等待有超时，但同步 `bindToLifecycle` 没有硬取消，绑定返回后通过 generation 检查隔离迟到结果。
+- **2026-11-16 设备修复**：在本轮绑定前安装 observer，并过滤 CameraX 重放的缓存 `OPEN`；首次真实打开前的缓存 `CLOSED` 不再误报断开。三轮真实 50 张／10 次重绑专项通过。
+- **回归测试**：`CameraStateMonitorTest` 和 `CameraSessionGateTest` 共 9 例，覆盖真实 OPEN、缓存状态重放、旧代次、重复中断、detach、互斥和有限退避策略。
+- **兼容性**：新增公开 `INTERRUPTED` 与 `SessionLost` 属于 MAJOR 级源码兼容影响，宿主 exhaustive `when` 必须补分支。
+- **仍未完成**：真实抢占/断开恢复、Monkey、实体机并发和厂商 Camera2 行为仍需实体机验收；首帧埋点仍待 P1 统一实施，不能把 CameraState.OPEN 当作首帧。详见 `docs/CAMERA-CORE-QUALITY-PERFORMANCE-REPORT.md` §2.2、§2.8。
 
-```kotlin
-// bindSession 末尾
-bound.camera.cameraInfo.cameraState.observe(mainExecutor) { s ->
-    when (s.type) {
-        CameraState.Type.PENDING_OPEN, CameraState.Type.OPENING ->
-            _state.update { it.copy(status = CameraStatus.OPENING) }
-        CameraState.Type.OPEN ->
-            _state.update { it.copy(status = CameraStatus.READY, error = null) }
-        CameraState.Type.CLOSED ->
-            fail(CameraError.SessionLost())            // 新增错误类型
-        CameraState.Type.ERROR ->
-            fail(CameraError.CameraStateError(s.error?.code, s.error?.cause))
-    }
-}
-```
+### A2 对焦：超时预算重排 + 跨线程状态机单线程化（核心已落地，真机待验收）
 
-`CameraStatus` 增 `INTERRUPTED`；`close()` / 重绑前 `removeObservers`。
-`READY` 后另发一次 `CameraCoreEvent.FirstFrame`（`PreviewView` 首帧回调由宿主触发），让宿主把"打开耗时"打在真实首帧上。
+- **初始证据**：旧实现 `DEFAULT_TIMEOUT_MILLIS = 2_500` 早于 CameraX 自动取消和内部 AF 窗口；`generation`/`pending`/`tracker` 还被相机回调线程直接读写，存在旧锁焦完成新请求的风险。
+- **已完成**：CameraX `setAutoCancelDuration(5, SECONDS)`，本地超时 6 s；Camera2 回调只把 AF 状态与接收时 generation 打包进 `Channel(CONFLATED)`，tracker、pending、settle 均在主线程 scope 收敛。同步硬件异常转为对焦失败，调用方取消恢复 Idle 并取消硬件操作。
+- **额外修复**：新绑定没有当前会话 AF 基线时，首个缓存 `FOCUSED_LOCKED` 不再完成请求；`FocusControllerTest` 覆盖 AF/Future 投递、旧代次、5/6 s 窗口、同步失败和调用方取消。
+- **仍需验收**：低光真机对焦成功率、≤6 s 收敛和终态稳定性；JVM fake 不证明厂商 3A 行为。
 
-- **验收**：Monkey/抢占测试下 `status` 能在 5 s 内从 `READY` 回到 `INTERRUPTED`；`capture()` 在 `INTERRUPTED` 下返回可识别错误而不是 `CaptureFailed`。
+### A3 变焦管线封住异常逃逸（核心已落地，真机待验收）
 
-### A2 对焦：超时预算重排 + 跨线程状态机单线程化
+- **初始证据**：旧 `ZoomDispatcher` 没有局部捕获硬件 Future 异常，worker 退出后变焦失效；提交时提前推进 `submittedRatio` 又会阻止失败后的重试。
+- **已完成**：局部捕获硬件异常并计入 `failedCount`，取消异常继续传播；`onResult` 统一回传成功/失败/超时，`submittedRatio` 只在成功后确认，失败、超时和 detach 后允许重试最新值。不增加全局 `CoroutineExceptionHandler`，不自动无限重试。
+- **回归测试**：`ZoomDispatcherTest` 覆盖异常后继续消费、failedCount 和成功确认；`ZoomController` 保持 latest-wins 与单次在途。
+- **仍需验收**：真机拔插/抢占和真实硬件 Future 延迟；150 ms 看门狗的跟手性调优仍是独立性能实验，不在稳定修复中预设收益。
 
-- **证据**：`FocusController.kt:174` `DEFAULT_TIMEOUT_MILLIS = 2_500`；`FocusController.kt:171` `FOCUS_AUTO_CANCEL_SECONDS = 3`；CameraX 1.5.3 内部 `AUTO_FOCUS_TIMEOUT_DURATION = 5000 ms`（aar 实测）。三者倒挂：**2.5 s < 3 s < 5 s**，低光/微距场景一定先报 `TIMEOUT`，随后设备真实上报的 `FOCUSED_LOCKED` 因 `deferred.isCompleted` 被丢弃（`FocusController.kt:162`），状态永不修正。
-  同时 `generation`/`pending`/`tracker` 全是普通字段（`FocusController.kt:38-42`），由主线程写、相机线程读（`:52-57`），无 volatile/锁 → 可能用**上一次点击**的 LOCKED 完成新请求（假对焦）。
-- **改法**：① 预算改 `setAutoCancelDuration(5, SECONDS)` + 我方 `timeoutMillis = 6_000`（只作兜底）；② `onCaptureCompleted` 只做 `afStates.trySend(afState)`（`Channel(CONFLATED)`），`tracker`/`settle` 全部收敛到 `Dispatchers.Main.immediate` 消费；③ `settle` 用 `if (!deferred.complete(state)) return`。
-- **验收**：新增单测"applyZoom/focus 在异常下不逃逸"；低光真机上 `FocusState` 在 ≤6 s 内必收敛，且不会出现 `Focused` 之后又 `Failed`。
+### A4 录像 `Finalize` 必须是唯一收尾出口（核心改造已落地，真机待验收）
 
-### A3 变焦管线封住异常逃逸
+- **已完成**：Finalize、停止、关闭和看门狗统一走幂等 `finish()`；每次录制使用 generation，旧事件不能清理下一代；重复停止不会重挂看门狗。超时和同步关闭都会关闭 recording 并清理/隔离输出，不再直接丢弃 `output`。
+- **已完成**：输出验证和清理在 IO 调度器执行；公开 `CameraCore.closeAndAwait(timeoutMillis)` 以统一总预算等待已接受的传感器回调、照片保存队列和录像 Finalize，同步 `close()` 保持非阻塞，并在清理 Job 结束后才取消共享 scope。
+- **已完成**：正常完成、时长/文件上限、满盘和编码失败按错误码分类；发布前使用 `MediaExtractor` 验证视频轨道，不可播放文件进入隔离，不发送正常 `VideoSaved`。没有引入语义未定的 `VideoPartialSaved`。
+- **回归测试**：`VideoRecordingControllerTest` 覆盖 Finalize 缺失、重复、跨代迟到、同步关闭、有序关闭超时、上限/满盘和不可播放残片；`PhotoCaptureControllerTest` / `PhotoSaveQueueTest` 覆盖照片传感器与保存两侧语义，API 契约锁定公开入口。
+- **2026-11-06 新增**：异步输出分配、Preparing 停止/关闭、10 s 软超时与迟到输出回滚；存储错误分类及 `QuarantinedVideoStore` 持久索引、公开查询/删除入口已有 JVM 回归。
+- **2026-11-16 模拟器验证**：私有/MediaStore 录像真实可播放，MediaStore 非 pending、非空，私有残片跨 Core 恢复及拍照后有序关闭通过；65 秒／3 段短耐久逐段验证、删除，fd 无持续增长。
+- **仍未完成**：真实门面并发关闭、SAF fd 计数/授权撤销、MediaStore pending 故障注入、真实进程死亡/断电及实体机可播放性仍需验收，详见 `docs/CAMERA-CORE-QUALITY-PERFORMANCE-REPORT.md` §2.1、§2.3、§2.8。
 
-- **证据**：`ZoomDispatcher.kt:52-62` `scope.launch { drain() }` 内无 `try/catch`；`ZoomController.kt:148-151` `awaitValue` 把 `future.get()` 的 `ExecutionException` 原样抛出（`Futures.kt:33`）；`CameraCore.kt:64` 只有 `SupervisorJob`，**无 `CoroutineExceptionHandler`** → 一次相机抖动 = 主线程未捕获异常 = 进程死。附：`drain` 死后 channel 只剩最新值，变焦静默失效。
-- **改法**：
+### A5 照片 `.part` 生命周期闭环（核心改造已落地，真机待验收）
 
-```kotlin
-// ZoomDispatcher.drain()
-val completed = try {
-    withTimeoutOrNull(watchdogMillis) { applyZoom(ratio); true } ?: false
-} catch (c: CancellationException) { throw c }
-catch (t: Throwable) { failedCount++; false }
+- **已完成**：拍摄失败与同步 `takePicture` 抛错统一清理临时文件、journal 和配额；保存失败保留可重试证据，达到 3 次上限后明确报错并清理。启动时在 IO worker 迁移旧目录，只删除不被有效 journal 引用的 `.part` 孤儿。
+- **已完成**：新照片中间文件和 journal 均位于 `noBackupFilesDir/camera-core`，避免 Auto Backup/设备迁移把未完成照片带到新设备。
+- **回归测试**：`PhotoSaveQueueTest` 覆盖拍摄失败、保存重试上限、失败配额、孤儿清理和旧目录迁移。
+- **仍未完成**：人为满盘、存储卸载和真实备份/恢复仍需 instrumentation/真机验收；被有效记录引用的 `.part` 应保留重投，不以“目录清零”为正确目标。
 
-// CameraCore
-private val scope = CoroutineScope(
-    SupervisorJob() + Dispatchers.Main.immediate +
-    CoroutineExceptionHandler { _, e -> _state.update { it.copy(error = CameraError.Unexpected(e)) } },
-)
-```
+### A6 让 journal 具备所有权，消灭 rebind 双写（核心改造已落地，真机待验收）
 
-同时 `submittedRatio` 只在**成功回调**里推进，失败置 `NaN`（现在在提交时就推进，`ZoomController.kt:144`，一旦超时该比例永久不再下发）。
-- **验收**：单测"applyZoom 抛异常 → 后续请求仍被处理、failedCount 递增"；真机拔插/抢占后进程不崩。
-
-### A4 录像 `Finalize` 必须是唯一收尾出口（看门狗 / `close()` / 错误码）
-
-- **证据 1（看门狗不清场）**：`VideoRecordingController.kt:272-282` 超时只 `state.video = Idle` + 发 `VideoFailed(Timeout)`，**不清理 `recording`**；`start()` 在 `recording != null` 时直接拒绝（`:60-63`，`isActive` = `synchronized(lock) { recording != null }`，`:56`）；`CameraCore.kt:122-126` 又用 `video?.isActive` 拒绝 `open()` → 一次挂死 = 该进程**永久不能录像、不能重绑**。更糟：看门狗挂在 `scope` 上，`CameraCore.close()` 的 `scope.cancel()`（`CameraCore.kt:179`）会直接把它取消 → 连兜底都没了。`stop()` 又无条件重挂（`:142`），而 `onStatus` 每秒调 `stop()`（`:201`）→ 15 s 窗口被无限续期。
-- **证据 2（`close()` 丢弃 output）**：`VideoRecordingController.kt:156-164` `runCatching { active?.close() }; synchronized(lock) { recording = null; output = null }`，**从不调用 `output.finalize`**；`detachControllers`（`CameraCore.kt:302-313`）同。后果：`onFinalize`（`:222-232`）里 `allocated?.finalize(...)` 因 `output == null` 整句跳过 → AppPrivate 留半成品 MP4、MediaStore 行永远 `IS_PENDING=1`、SAF 的 `ParcelFileDescriptor`（`VideoOutputFactory.kt:214`）不关闭 → fd 泄漏到后续 `openFileDescriptor` 抛 `FileNotFoundException`。Alibi 的做法是先 `stopActiveRecording()` 再 `withTimeoutOrNull { finalizer.await() }` 最后才 `closeCamera()`（其注释：Camera can only be closed after the recording has been finalized）。
-- **证据 3（错误码一律删除）**：`:228-232` `val failed = event.hasError(); allocated?.finalize(!failed, resolvedUri)`；CameraX 1.5.3 的 `hasError()` 就是 `mError != 0`，只有 `ERROR_NONE` 例外 → `ERROR_INSUFFICIENT_STORAGE` 时文件里已有有效 `mdat`（缺 `moov` 可修）却被 `VideoOutputFactory.kt:128-130/142-146/180-186` 三处 `delete` 删掉；未来启用 `setDurationLimit`/`setFileSizeLimit` 后 `ERROR_DURATION_LIMIT_REACHED`/`ERROR_FILE_SIZE_LIMIT_REACHED` 也会被当成失败删除。
-- **改法**：① `stop()` 返回 `CompletableDeferred<Unit>`，`close()`/`detachControllers` 里 `withTimeoutOrNull(3_000) { finalizer.await() }` 后再置空；超时则 `synchronized(lock) { output?.also { output = null }; recording.also { recording = null } }?.finalize(false, null)`。② 看门狗移到独立 `SupervisorJob`（或 `Handler.postDelayed`），`armFinalizerWatchdog` 幂等（`isActive` 则 return）。③ 超时分支必须清对象图（`recording?.close()` + `finalize(false, null)`）。④ 错误码白名单：`ok = error == ERROR_NONE || ERROR_DURATION_LIMIT_REACHED || ERROR_FILE_SIZE_LIMIT_REACHED`；`INSUFFICIENT_STORAGE` → 保留文件 + `VideoPartialSaved(reason = StorageFull)`。⑤ 新增 `VideoState.Error(reason)`，不要用 `Idle` 掩盖"可能不完整"。
-- **验收**：注入"Finalize 永不返回"的 fake，二次 `start()` 能成功；`close()` 后 SAF fd 计数不增长；满盘模拟下文件被保留且事件为 `PartialSaved`；MediaStore 无 pending 残留。
-
-### A5 照片 `.part` 生命周期闭环（含孤儿 GC）
-
-- **证据**：`PhotoCaptureController.kt:146-151`（同步抛异常）、`:211-221`（`onCaptureFailed`）、`:166-170`（零字节）三条失败路径**都不删** temp；`.part` 全仓只在 `:98` 创建，无 sweep、无 `deleteOnExit`。`filesDir` 写满后 `takePicture` 直接 `ERROR_FILE_IO`，journal 的 `writeText` 会连带删表（`PendingPhotoJournal.kt:71`）→ "失败 → 更多孤儿 → 更满"自我放大。
-- **改法**：统一 `fun discardPending(task) { runCatching { task.temporaryFile.delete() }; journal.remove(task.id); budget.release(task.reservedBytes) }` 接入三处；Controller 构造时（`Dispatchers.IO`）做一次孤儿 GC：`pendingCaptureDirectory(ctx).listFiles { it.name.endsWith(".part") }` 与 `journal.load()` 的 path 集合做差集删除；目录与 journal 一并搬到 `context.noBackupFilesDir`（见 D5）。
-- **验收**：人为让磁盘满后恢复，目录内 `.part` 数回到 0；Auto Backup 恢复后不会在新设备"凭空出现旧照片"。
-
-### A6 让 journal 具备所有权，消灭 rebind 双写
-
-- **证据**：`CameraCore.kt:265-271` 每次 `bindSession` 新建 journal + controller 并立刻 `recoverPending()`；`PhotoCaptureController.kt:158-189` 不看 `entry.stage`；`PendingPhotoJournal.kt:133-134` 所有实例同一路径，而锁是实例级 `private val lock = Any()`（`:30`）。rebind 时旧 worker 还在写同一个 `.part` → 相册出现两张一样的照片，或 `GalleryPhotoSink.kt:195` 抛 `IOException("pending capture ... disappeared")`。
-- **改法**：journal 改进程级单例（`@Volatile` + `synchronized` 懒加载）；`Entry` 增 `ownerToken`（`pid-bootId-uuid`）+ `heartbeatAtMillis`，`recoverPending` 跳过"他人持有且心跳 < 30 s"的 `SAVING` 行；更彻底的做法是把保存队列提到 `CameraCore` 之外的 `@Singleton PhotoSaveQueue`，rebind 不再触碰 journal（CameraX 的 `ImageSaver` 就是 per-request 对象，保存与 use case 生命周期解耦）。
-- **验收**：rebind 压测（拍照中途切前后摄 ×50）→ `SavedPhoto` 数 == 快门数，无重复、无失败事件。
+- **已完成**：保存队列由每个 `CameraCore` 持有并跨重绑存活，重绑只替换轻量 `PhotoCaptureController`，不再重新启动恢复 worker。该实现不是跨多个 `CameraCore` 的全局单例。重绑在解绑前等待已接受的传感器回调，保存队列继续 draining。
+- **已完成**：journal 按路径在进程内共享，capture ID 的进程内认领阻止其他队列接管活跃任务；稳定 UUID、原目的地和 attempts 持久化，恢复先查询已发布成品，命中只补清理而不重复 `store()`。语义是至少一次处理 + 持久化去重，不是跨进程 exactly-once。
+- **回归测试**：`PhotoSaveQueueTest` 9 例覆盖跨 owner 去重、发布后 journal 未清理窗口和关闭超时接管；`PhotoCaptureControllerTest` 4 例覆盖传感器 draining、失败、超时和取消。
+- **2026-11-16 模拟器验证**：`P0CaptureRebindTest` 每组 5 张立即重绑，共 50 张，按完整 capture UUID 核对成品、失败与 `.part`；额外连续三轮通过，并验证拍照后有序关闭。它不是进程死亡测试。真实进程死亡/断电、MediaStore/SAF 照片成品核对和切前后摄仍需单独验收，不能把被拒绝的快门计入成功。
 
 ---
 
@@ -159,7 +136,7 @@ private val scope = CoroutineScope(
 - **改法**：整文件重写为追加日志：`record`/`markSaving` 各追加一行，删除写 tombstone 行（`"-\t<id>"`），死行超过 `entries.size + 8` 时 compact（tmp + rename）；坏行跳过而不是删全表（`storage/PendingPhotoJournal.kt`）。
 - **验收**：`PendingPhotoJournalTest` 全绿；连拍 20 张时主线程单次 `record` 为 O(1)。
 
-> 仍未做（按 M1/M2 顺序）：`ImageCapture` 直写 MediaStore（B8，砍掉 filesDir→相册整文件拷贝）、postview（B9，按快门即出图）、视频 Finalize 单一出口（A4）。
+> 仍未做（按 M1/M2 顺序）：`ImageCapture` 直写 MediaStore（B8，砍掉 filesDir→相册整文件拷贝）、postview（B9，按快门即出图）。视频 Finalize 核心改造见 A4，真机验收仍未完成。
 
 ---
 
@@ -169,12 +146,12 @@ private val scope = CoroutineScope(
 
 ### P1 配置热更新：`updateConfig(config)`
 
-- **问题**：此前改闪光/目的地/码率也要 `open()`，等于预览黑一下、录像要人停。
-- **改法**：新增 `internal/ConfigDiff.requiresRebind(old, new)`，把配置分成两类——
-  - **就地生效**：`photo.destination`、`video.destination`、`photo.flashMode`、`video.bitRate`、`video.audioEnabled`、`video.maxDurationMillis`、`video.maxFileBytes`、`rotationSource`、两个 timeout；
-  - **需要重绑**：`lens`、`extension`、`bindVideoUseCase`、`keepAnalysisStreamForAutofocus`、`photo.quality/aspectRatio/preferHardwareJpeg/jpegQualityOverride`、`photo.maxPendingCaptures/maxPendingBytes`、`video.quality/aspectRatio/stabilization/frameRate`（都在 `UseCaseFactory`/`CaptureProfile` 构建期解析，或由控制器持有单一实例）。
-- **语义**：需要重绑且**正在录像**时返回 `InvalidState`，不打断录像；否则走一次 `open(config)`；无需重绑时就地改 `config`、`session.imageCapture.flashMode`（扩展活跃时强制 OFF）与 `_state` 的镜头/闪光。
-- **验收**：`ConfigDiffTest` 9 例覆盖两类划分；就地路径不经过 `open()`（复用同一 `session`），闪光变更可立刻从 `state.flashMode` 读到。
+- **原则**：只把真正在操作时读取的字段列为热更新；不能为了预览不中断而让配置永远不生效。
+- **当前分类**：
+  - **就地/下一次操作生效**：`photo.destination/mirrorFrontCamera`、`video.destination/audioEnabled/maxDurationMillis/maxFileBytes`、两个 timeout；`rotationSource` 替换活动来源并同步 Preview/ImageCapture 和空闲 VideoCapture。
+  - **需要重绑**：`lens`、`extension`、`bindVideoUseCase`、`keepAnalysisStreamForAutofocus`、`photo.quality/aspectRatio/preferHardwareJpeg/jpegQualityOverride/maxPendingCaptures/maxPendingBytes`、标准管线 `photo.flashMode`、`video.quality/aspectRatio/bitRate/stabilization/frameRate`。
+- **语义**：需要重绑且**正在录像**时返回 `InvalidState`，不打断录像；否则经 `sessionGate` 重绑。标准闪光变化必须重新计算 ZSL，扩展管线保持厂商闪光策略。`setFlashMode()` 为异步请求，不宣称返回时已经生效。
+- **验收**：`ConfigDiffTest` 11 例覆盖码率、闪光/ZSL、旋转源及两类划分；真实管线应用效果仍需设备验证。
 
 ### P2 权限与可用性前置判断
 
@@ -205,23 +182,23 @@ private val scope = CoroutineScope(
 
 | ID | 问题 | 证据 | 改法要点 |
 |---|---|---|---|
-| S1 | `setFlashMode` 破坏 ZSL 不变量 | `CameraCore.kt:360-364` 只改 `imageCapture.flashMode`；`CaptureProfile.kt:45-48` 规定 ZSL 仅 `flashMode == OFF` 成立；`UseCaseFactory.kt:70` 已按 bind 时的 profile 设了 `CAPTURE_MODE_ZERO_SHUTTER_LAG` | 运行时把 flash 从 OFF 改走 → 立即把 `captureMode` 降为 `MINIMIZE_LATENCY`（或 `setZslDisabled(true)`）并重算 profile；否则下一次快门必失败而预览一切正常（最典型的"只有真机才复现"缺陷） |
+| S1（核心已修复） | 原 `setFlashMode` 只改闪光而保留旧 ZSL | 初始证据：旧实现只改 `imageCapture.flashMode`；CameraX 1.5.3 无运行时 capture-mode setter | 标准管线经 sessionGate 异步重绑并重算 profile；扩展管线保持厂商闪光策略；`ConfigDiffTest` 锁定分类，真机待验收 |
 | S2 | `CameraBinder` 的 use case 构建在 `try` 之外 | `CameraBinder.kt:74-108` 在 try(110) 外；抛出 → 逃出降级循环 → `CameraCore.kt:156` 包成 `BindFailed(0, …)` | 把构建挪进 `try`；`BindFailed(attempts, causes: List<Throwable>)` 保留每步原因 |
-| S3 | `close()` 的 unbind 是死代码 | `CameraCore.kt:175-176` `mainExecutor.execute { provider?.unbindAll() }` 后立即 `provider = null` | 捕获局部变量：`val p = provider; mainExecutor.execute { p?.unbindAll() }`，或直接同步 `unbindAll()` |
+| S3（已修复） | 原 `close()` 的异步 unbind 读取已置空 provider | 初始证据：`CameraCore.kt:175-176` 先提交读取 nullable provider 的任务再置空 | `CameraCore.close()/finishClose()` 先使 generation 失效，捕获 provider 局部变量后异步解绑；同步入口保持非阻塞，公开 `closeAndAwait()` 统一等待照片与录像收尾 |
 | S4 | `SimpleLifecycleOwner` DESTROYED 后 `resume()` 抛异常 | `SimpleLifecycleOwner.kt:23` `createUnsafe`、`:33` 直接赋 `RESUMED` | 改走 `handleLifecycleEvent(ON_RESUME/ON_PAUSE/ON_DESTROY)`；DESTROYED 后一律 no-op；加主线程断言 |
-| S5 | `FocusAfTracker.reset()` 不清基线 → 切镜头必等 2.5 s | `FocusAfTracker.kt:26-28` 只清 `sawScan`；`:44` `trustworthy = sawScan \|\| state != lastState`；`CameraCore.kt:223` controller 跨 rebind 复用 | 增 `resetBaseline()`：`lastState` 置 null 表示"无基线，首个终态须经 `sawScan`"；`attach()` 时调用 |
+| S5（核心已修复） | 原 Focus 跨重绑缓存终态可能误完成新请求 | 初始证据：tracker 在主线程和相机线程共享，reset/attach 的会话边界不完整 | 回调携带接收时 generation 合流主线程；新绑定要求 AF 基线，缓存锁焦不能完成请求；`FocusControllerTest` 覆盖 |
 | S6 | 变焦 ticker 不感知相机态 | `ZoomController.kt:116-125` 只看 `model.isAnimating`；`detach()` 只 `cancel()` | 循环条件加 `control != null`；`detach()` 里 `submittedRatio = NaN` |
 | S7 | `MediaStore` 发布不校验 | `GalleryPhotoSink.kt:101-104` `openOutputStream` 为 null 时静默跳过；`:106-110` `update` 返回值不检查就 `source.delete()` | null → 删行抛错；`updated != 1` → 删行；发布前校验 `source.length() > 0`；补 `WIDTH/HEIGHT/DATE_ADDED` |
 | S8 | API<29 扫描异步 + `discard` 不重扫 | `GalleryPhotoSink.kt:149-154` 回调为 null；`:168-183` 删除不通知 scanner | 用 `OnScanCompletedListener` + suspend 等待并返回 `content://`；删除后重扫 |
 | S9 | 录像音频异常被吞 | `VideoRecordingController.kt:90-97` 只 catch `SecurityException` 且静默降级 | 用 `PendingRecording.withAudioEnabled(AudioConfig.Builder().setAudioSource(MediaRecorder.AudioSource.CAMCORDER).build())`；无权限时发 `VideoFailed(AudioPermissionMissing)` 而不是无声录制 |
 | S10 | 自动停止只在 `Status` 到达时判断 | `VideoRecordingController.kt:181-205` | `Status` 粒度约 1 s，`maxDuration`/`maxFileBytes` 会超调；改用 `withFileSizeLimit()`（MediaStore 输出）或用高频计时器兜一层 |
-| S11 | `retryFailedSaves` 绕过配额 | `PhotoCaptureController.kt:194-200` 无 `tryAcquire`、无上限 | `take(maxPendingCaptures - budget.pending)` + 每项 `tryAcquire` + `attempts` 上限 |
-| S12 | `close()` 后仍接受 `capture()` | `PhotoCaptureController.kt:87` 无 closed 标志 | `AtomicBoolean closed`，首行返回 `CaptureFailed(CameraClosed)` |
+| S11（已修复） | `retryFailedSaves` 绕过配额、无重试上限 | 初始实现重试重新取任务但没有预留配额与 attempts 上限 | `PhotoSaveQueue` 为失败任务保留原张数/字节配额，手动重试复用预留；journal 持久化 attempts，最多 3 次，最终失败明确上报并清理 |
+| S12（已修复） | `close()` 后仍接受 `capture()` | 初始 `PhotoCaptureController` 没有 closed 状态 | 快门边界的 `@Volatile closed` 与保存队列关闭状态双重拒收，返回 `SessionClosed`；重绑只关闭旧 CameraX 快门边界，不中断 `CameraCore` 持有的保存队列 |
 | S13 | 防抖能力"或"合并 → 绑定抛错 → **静默丢 video**（能预览、永远录不了） | `CameraCapabilitiesReader.kt:56-61,75` `stabilizationByCharacteristic \|\| stabilizationByRecorder`；`VideoOutputFactory.kt:70-72` 据此 `setVideoStabilizationEnabled(true)`；硬不支持时 `bindToLifecycle` 抛 `IllegalArgumentException`，被 `CameraBinder.kt:59-66` 第 3 步（去 video）吃掉 → 会话 Ready 但 `session.videoCapture == null`，`startRecording` 回 `NotReady`，`BindFailed` 还报告"降级成功" | 改 **AND**（characteristic && `Recorder.getVideoCapabilities().isStabilizationSupported`，Alibi 即如此）；只在 `enabled && supported` 时开；AUTO 降级发 `StabilizationDegraded` 事件而不是无声 |
-| S14 | `AppPrivate` / 旧式相册目录不 `mkdirs` → **首段录像必失败且不自愈** | `VideoOutputFactory.kt:81-83` `File(filesDir, "camera-core/videos/…")` 无 mkdirs；`:86-93` Legacy 同（对照 `PhotoSink.kt:41`、`PhotoCaptureController.kt:103` 都建） | `allocate()` 内 `parentFile?.mkdirs()`；Legacy 补 `WRITE_EXTERNAL_STORAGE`/存储状态检查；API 24–28 优先走 `MediaStore` + `FileDescriptorOutputOptions` |
+| S14（核心已修复） | 原 AppPrivate/旧式相册输出未可靠创建父目录 | 初始证据：输出分配只构造 File | `StorageErrorPolicy.prepareFile()` 创建/验证父目录并检查挂载和基础空间；`StorageErrorPolicyTest` 覆盖，真实存储故障待验收 |
 | S15 | 无 `RECORD_AUDIO` 自检：无声录制，或 `IllegalStateException` 穿透崩溃 | `VideoRecordingController.kt:89-97` 只 catch `SecurityException`；CameraX 随后 `checkState(recorder.isAudioSupported())` 抛 `IllegalStateException`，穿过 `CameraCore.kt:369-378`（无 try）；全库无 `checkSelfPermission` | 启动前 `ContextCompat.checkSelfPermission` + `recorder.isAudioSupported`；不可用则显式 `withAudioEnabled(false)` 并发 `VideoFailed(PermissionMissing(RECORD_AUDIO))` |
-| S16 | `setTargetFrameRate(Range(fps, fps))` 硬钉固定档 → 同 S13 的静默丢 video | `VideoOutputFactory.kt:73-75`；CameraX 只接受 `CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES` 中精确存在的 range | 用 `Camera2CameraInfo.getCameraCharacteristic(CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)` 选包含目标值的 range，否则退回 `Range(30,30)`；`createRecorder` 的 `cameraInfo` 参数（`:40`）当前恒为 null（`CameraBinder.kt:102-107`），正好补上 |
-| S17 | 开了防抖就无条件把画质压到 FHD 起 | `VideoOutputFactory.kt:47-57` `QualitySelector.fromOrderedList(FHD, HD, SD, lowerQualityOrHigherThan(SD))`，**丢弃 `decision.quality`**；`VideoStabilizationPolicy.kt:38-54` 已算好的 SD/HD 被无视 | policy 直接产出 selector：显式 quality 优先 + `lowerQualityOrHigherThan` 回退；只有 UHD/HIGHEST 才收进包络（对标 Alibi `shouldUseStabilizedAutoQuality`） |
+| S16（核心已修复） | 原固定帧率可能不是设备公布区间 | 初始证据：用目标 fps 构造 `Range(fps,fps)` | 仅返回实际公布区间，优先最窄，未命中时选最近区间；不硬退回未声明的 30..30；`VideoCaptureQualityPolicyTest` 覆盖 |
+| S17（核心已修复） | 原防抖 QualitySelector 丢弃 decision.quality | 初始证据：固定 FHD/HD/SD 降级列表 | 从 decision.quality 向下、再向上回退，最高 FHD；完整 SessionConfig 组合预检仍留待独立依赖升级 |
 | S18 | 无 `moov` 保护、无分段：进程被杀/断电 = 整段报废 | `VideoOutputFactory.kt:44-60` 未设任何 limit；CameraX 用 `MediaMuxer` 直写，`moov` 只在 finalize 追加 → 非正常终止留下只有 `mdat` 的文件（`ffprobe: moov atom not found`），且 `IS_PENDING=1` 连"可见但坏"都不是 | ① 分段：`setDurationLimitMillis(120_000)`，`ERROR_DURATION_LIMIT_REACHED` 视为成功并自动开下一段（对标 Alibi `IntervalRecorderService`）；② 启动时用 `MediaExtractor` + `MediaMuxer` 重封装残片（复制不重编码，顺带 `setOrientationHint` 解决 S19）；③ 升级 1.6.x 的 Media3 muxer（见 C1） |
 | S19 | 录制中旋转无解：整段视频歪 90°，文档承诺"未实现" | `VideoOutputFactory.kt:63-64` `setTargetRotation` 只在 bind 时定；`CameraCore.kt:407-411` `updateRotation()` 只改 `imageCapture`；`VideoRecordingController.kt:45` `rotationSource` 参数 `@Suppress("unused")`；`MediaStoreOutput`（`:159-200`）不写 `ORIENTATION`（Q+ 该列只读） | ① `start()` 前用 `rotationSource.currentRotation()` 设 `videoCapture.targetRotation`，并在录制中让 `updateRotation()` 显式 no-op 而不是静默错改；② 停录后用 `MediaExtractor`+`MediaMuxer` 复制 sample + `setOrientationHint` 修正（S18 的修复器复用同一段代码）；③ 把实际 rotation 暴露给宿主做播放层旋转 |
 
@@ -346,14 +323,14 @@ private val scope = CoroutineScope(
 
 | ID | 问题 | 现状 | 改法 |
 |---|---|---|---|
-| D1 | 没有版本控制 | `git log` → `fatal: not a git repository`（有 `.gitignore` 无 `.git`） | 建仓 + 打 tag，`docs/EXTRACTION-MAP.md` 作为首个 commit 的溯源说明 |
-| D2 | 没有 CI | 无 `.github/` | GitHub Actions：`assembleRelease` + `testDebugUnitTest` + `lint`（当前 57 单测/0 lint 是人工结论，应自动守护） |
+| D1 | 尚未确定对外发布版本 | 已有 Git 仓库；构建脚本未声明库发布版本 | 由维护者确定首个版本及发布流程；不自行 commit、tag 或发布 |
+| D2 | 没有 CI | 无 `.github/`；本地 151 个 JVM 单测、lint 0 error／14 warning 和 Debug/Release 已验证 | GitHub Actions 执行 `scripts/verify-p0.sh jvm`，不得把本地结果写成已有 CI |
 | D3 | 没有 API 兼容性护栏 | 无 `binary-compatibility-validator`、无 api dump | 加 `apiValidation {}` 生成 `api/camera-core.api`，CI 校验；`CameraCoreConfig` 等 data class 的构造签名即二进制 ABI，加字段就是 breaking |
 | D4 | 零日志 | `grep android.util.Log` → 0 命中；`runCatching{}.getOrNull()` 吞掉所有能力探测失败 | `CameraCoreConfig.debugLogging: Boolean` + 内部 `Logger` 接口；`runCatching` 改 `onFailure { log.w(...) }`；能力降级要能被宿主看到 |
-| D5 | 中间态放在 `filesDir` | `PhotoSink.kt:41`、`PendingPhotoJournal.kt:134`、`VideoOutputFactory.kt:82`（AppPrivate 录像也进 `filesDir`） | 中间态全搬 `noBackupFilesDir`：Auto Backup 会把旧设备的 `.part`/journal 恢复到新设备，`recoverPending()` 会把旧照片塞进新相册（隐私事件）；AppPrivate 录像同理 |
-| D6 | 错误类型不完整 | `CameraError.kt` 缺 in-use/disconnected/provider-init；`Timeout` 无 `cause`；`BindFailed(attempts=0)` 语义错 | 增 `CameraInUse` / `Disconnected` / `ProviderInitFailed` / `SessionLost` / `ExtensionFailed`；`Timeout(operation, millis, cause)`；`BindFailed(attempts, causes)` |
+| D5（照片已完成，视频待办） | 中间态放在 `filesDir` | 照片 `.part` 与 journal 已迁至 `noBackupFilesDir/camera-core` 并迁移旧记录；AppPrivate 录像输出仍按初始实现使用 `filesDir` | 照片侧已完成；后续独立迁移 AppPrivate 录像中间态，避免把本批完成范围扩大到视频 |
+| D6（进行中） | 会话错误类型已补齐，其余分类待收敛 | 已有 `InUse` / `Disconnected` / `SessionLost` 及带 cause 的 `Timeout`；非 CameraX 异常仍可能归为 `BindFailed(attempts=0)` | 继续区分 provider 初始化和会话失败；调整 `BindFailed` 构造或新增公开分支前必须评估 JVM/源码兼容性 |
 | D7 | Manifest 强制给宿主加权限 | `AndroidManifest.xml:8-9` 声明 `CAMERA` + `RECORD_AUDIO`（还有 `WRITE/READ_EXTERNAL_STORAGE`），会被 manifest merger 提升进宿主 | 库只保留 `uses-feature`（`camera.any` / `camera.autofocus` / `microphone`，全部 `required=false`），权限由宿主按需声明 |
-| D8 | 测试覆盖偏向纯函数 | 10 个单测文件都在测可测逻辑（SmoothZoom/ZoomDispatcher/FocusAfTracker/journal/budget/profile/naming）；`PhotoCaptureController`（288 行）与 `VideoRecordingController`（292 行）**零测试** | 抽 `PhotoCaptureGateway` / `RecordingGateway` 接口把 `ImageCapture`/`VideoCapture`（final 类，无法 mock）包一层，用 fake 覆盖本文 A4/A5/A6/S1/S10 的回归 |
+| D8（进行中） | fake/契约与模拟器正常门面已覆盖，真实并发和故障恢复仍需补齐 | 当前 151 个 JVM 单测；模拟器覆盖正常绑定、录像/存储、50 张重绑和有序关闭。`open/close/switchLens` 真实并发、进程死亡及 SAF/厂商故障仍未覆盖 | 复用最小 gateway/fake 和共享测试调度器补门面编排；增加实体机及真实故障注入，不能用 JVM 或模拟器正常路径替代 |
 | D9 | 无性能基准 | 无打点 | 加 `CameraTimings`：`providerReady / extensionsResolved / capabilitiesRead / bound / firstFrame / shutterToPostview / shutterToSaved`，`debugLogging` 下以事件发出；配 Macrobenchmark 或真机脚本跑 p50/p95 |
 
 ---
