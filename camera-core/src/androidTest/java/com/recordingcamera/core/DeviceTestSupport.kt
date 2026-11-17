@@ -37,7 +37,10 @@ internal suspend fun CameraCore.captureForDeviceTest(): SavedPhoto = coroutineSc
     }
 }
 
-internal suspend fun CameraCore.recordForDeviceTest(durationMillis: Long = 250L): SavedVideo = coroutineScope {
+internal suspend fun CameraCore.recordForDeviceTest(
+    durationMillis: Long = 250L,
+    beforeStop: suspend () -> Unit = {},
+): SavedVideo = coroutineScope {
     val result = async(start = CoroutineStart.UNDISPATCHED) {
         events.first { it is CameraCoreEvent.VideoSaved || it is CameraCoreEvent.VideoFailed }
     }
@@ -52,6 +55,7 @@ internal suspend fun CameraCore.recordForDeviceTest(durationMillis: Long = 250L)
     withTimeout(durationMillis + 30_000L) {
         state.first { (it.video as? VideoState.Recording)?.elapsedMillis?.let { elapsed -> elapsed >= durationMillis } == true }
     }
+    beforeStop()
     withContext(Dispatchers.Main) { stopRecording() }
     when (val event = withTimeout(35_000) { result.await() }) {
         is CameraCoreEvent.VideoSaved -> event.video
@@ -61,6 +65,29 @@ internal suspend fun CameraCore.recordForDeviceTest(durationMillis: Long = 250L)
 }
 
 internal fun descriptorCount(): Int = java.io.File("/proc/self/fd").list()?.size ?: -1
+
+internal fun descriptorSummary(): String = java.io.File("/proc/self/fd").listFiles().orEmpty()
+    .mapNotNull { file ->
+        try {
+            android.system.Os.readlink(file.absolutePath)
+        } catch (_: Exception) {
+            null
+        }
+    }
+    .groupingBy(::descriptorGroup)
+    .eachCount()
+    .toSortedMap()
+    .entries
+    .joinToString { (target, count) -> "$target=$count" }
+
+private fun descriptorGroup(target: String): String = when {
+    target.startsWith("socket:[") -> "socket"
+    target.startsWith("pipe:[") -> "pipe"
+    target.startsWith("anon_inode:[") -> target.removePrefix("anon_inode:[").removeSuffix("]")
+    target.startsWith("/dev/ashmem") -> "/dev/ashmem"
+    target.startsWith("/memfd:") -> target.substringBefore(" (deleted)")
+    else -> target
+}
 
 internal fun targetContext(): Context =
     androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext

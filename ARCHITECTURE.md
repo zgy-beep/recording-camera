@@ -197,7 +197,7 @@ start() → 返回“已接受” → Preparing → 后台 Executor 分配输出
 
 共享 `testing/FakeCoreStateSink` 与门面使用同一 `projectEvent()`，统一状态与事件观测；Controller 和照片保存队列的 IO 调度器与所属 `runTest` 使用同一个 `TestScheduler`，超时和看门狗使用虚拟时间，不用 `Thread.sleep()` 等待异步结果。
 
-设备测试位于 `src/androidTest`：`P0DeviceSmokeTest` 覆盖真实录像、MediaStore 发布和残片恢复；`P0CaptureRebindTest` 每组 5 张立即重绑，共 50 张，并验证已接受拍照后的有序关闭；`P0SoakTest` 必须显式传入 `soakSeconds`，逐段检查视频轨道、记录实际分辨率/帧率和 fd 趋势，并删除已验证分段。统一入口是 `scripts/verify-p0.sh` 的 `device` / `soak <seconds>`。2026-11-16 Pixel9_API36 模拟器的全部 6 个设备场景通过；65 秒短耐久完成 3 段，fd 为 158→156→155。额外连续三轮 50 张／10 次重绑专项也通过。
+设备测试位于 `src/androidTest`：`P0DeviceSmokeTest` 覆盖真实录像、MediaStore 发布和残片恢复；`P0CaptureRebindTest` 每组 5 张立即重绑，共 50 张，并验证已接受拍照后的有序关闭；`P0SoakTest` 必须显式传入 `soakSeconds`，逐段检查视频轨道、记录实际分辨率/帧率和 fd 趋势，并删除已验证分段。CameraX Finalize 后 `Recorder` 可继续持有编码器，fd 静默也不代表资源已经释放；因此在每段停止前的活跃编码阶段于 10 秒上限内等待 fd 连续 1 秒波动不超过 2，相对首段的允许增长仍为 32。关闭后另等 fd 在 10 秒内回到相对打开后同一预算并静默，避免把异步回收误报为释放完成。统一入口是 `scripts/verify-p0.sh` 的 `device` / `soak <seconds>`。2026-11-16 Pixel9_API36 模拟器的全部 6 个设备场景通过；65 秒短耐久完成 3 段，fd 为 158→156→155。额外连续三轮 50 张／10 次重绑专项也通过。首次两小时请求在第 29 次即时 fd 采样时失败。2026-11-17 新观测点的 240 秒／7 段定向复测通过，活跃 fd 为 186–192，关闭后为 110（打开后为 107）；仍需完整两小时重跑。
 
 仍未通过验收：`open/close/switchLens` 的真实并发与恢复、绑定降级路径、厂商 Camera2/3A 行为、SAF 及真实故障注入、进程死亡/断电、相机抢占，以及中低端和高端实体机性能。模拟器正常路径通过不等于这些场景已覆盖。
 
