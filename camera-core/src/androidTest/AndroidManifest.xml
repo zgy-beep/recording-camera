@@ -5,5 +5,13 @@
             android:name="com.recordingcamera.core.P0ProcessDeathFixtureService"
             android:exported="false"
             android:process=":p0Crash" />
+
+        <provider
+            android:name="com.recordingcamera.core.P0DocumentsProvider"
+            android:authorities="com.recordingcamera.core.test.p0.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS"
+            android:process=":p0Provider" />
     </application>
 </manifest>
