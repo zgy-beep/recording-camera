@@ -55,9 +55,10 @@
 - **已完成**：`CameraSessionGate` 串行执行打开、切镜头和配置重绑；`close()` 同步失效当前代次。重绑、失败和关闭移除 observer，旧 OPEN 不会直接恢复 READY。
 - **已完成**：可恢复错误按 250/500/1000 ms 最多重试 3 次；宿主主动操作取消自动恢复。provider/OPEN 等待有超时，但同步 `bindToLifecycle` 没有硬取消，绑定返回后通过 generation 检查隔离迟到结果。
 - **2026-11-16 设备修复**：在本轮绑定前安装 observer，并过滤 CameraX 重放的缓存 `OPEN`；首次真实打开前的缓存 `CLOSED` 不再误报断开。三轮真实 50 张／10 次重绑专项通过。
-- **回归测试**：`CameraStateMonitorTest` 和 `CameraSessionGateTest` 共 9 例，覆盖真实 OPEN、缓存状态重放、旧代次、重复中断、detach、互斥和有限退避策略。
+- **回归测试**：`CameraStateMonitorTest` 和 `CameraSessionGateTest` 共 10 例，覆盖真实 OPEN、缓存状态重放、`OPENING` 携带 `StateError`、旧代次、重复中断、detach、互斥和有限退避策略。
 - **兼容性**：新增公开 `INTERRUPTED` 与 `SessionLost` 属于 MAJOR 级源码兼容影响，宿主 exhaustive `when` 必须补分支。
-- **仍未完成**：真实抢占/断开恢复、Monkey、实体机并发和厂商 Camera2 行为仍需实体机验收；首帧埋点仍待 P1 统一实施，不能把 CameraState.OPEN 当作首帧。详见 `docs/CAMERA-CORE-QUALITY-PERFORMANCE-REPORT.md` §2.2、§2.8。
+- **2026-11-20 模拟器验收**：`P0CameraInterruptionDeviceTest` 以同进程第二个 Camera2 客户端触发真实相机服务冲突，验证 `InUse` 中断、释放后的有限恢复及同一 Core 可播放录像；同时修复 `OPENING` 携带 `ERROR_CAMERA_IN_USE` 被忽略的问题。该测试不代表跨应用优先级或实体机抢占已覆盖。
+- **仍未完成**：跨应用/实体机抢占与断开恢复、Monkey、实体机并发和厂商 Camera2 行为仍需实体机验收；首帧埋点仍待 P1 统一实施，不能把 CameraState.OPEN 当作首帧。详见 `docs/CAMERA-CORE-QUALITY-PERFORMANCE-REPORT.md` §2.2、§2.8。
 
 ### A2 对焦：超时预算重排 + 跨线程状态机单线程化（核心已落地，真机待验收）
 
@@ -83,7 +84,7 @@
 - **2026-11-16/17 模拟器验证**：私有/MediaStore 录像真实可播放，MediaStore 非 pending、非空，私有残片跨 Core 恢复及拍照后有序关闭通过；65 秒／3 段短耐久逐段验证、删除，fd 无持续增长。首次两小时请求在第 29 次即时 fd 采样时失败，不能计为通过；严格静默窗口短复现也在第 4 段由 135 升至 170，超过原上限 32。临时十二段生命周期诊断显示空闲 fd 在 164–217 间波动，关闭 10 秒后回落至 110（打开后为 108），但诊断不代替正式断言。现改为停止前的活跃编码阶段采样、关闭后有界等待回收，保留原预算；新观测点的 240 秒／7 段定向复测通过，活跃 fd 为 186–192，关闭后为 110（打开后为 107）。随后完整 7200 秒重跑完成 192 段，全部轨道验证并删除；活跃 fd 为 283–302（首段 301），关闭后为 210（打开后为 218），实际输出均为 720×1280、7–12 fps。同次 6 项设备测试 0 失败、0 跳过，两小时模拟器开发阻断通过；8 小时耐久和实体机验收仍未完成。
 - **2026-11-17 会话设备验收**：`P0SessionDeviceTest` 的并发 `open/switchLens/open`、打开中同步 `close()` 和录像中拒绝重绑 3 个场景通过，成品可播放；公开门面的已验证范围不再只是拍照后有序关闭。
 - **2026-11-20 Provider 故障验收**：`P0ProviderDeviceTest` 使用独立进程测试 `DocumentsProvider` 注入打开拒绝和有界阻塞，验证 `PermissionMissing`、10 秒分配软超时、文档回滚、迟到 fd 关闭及同一 Core 恢复可播放录像；测试仅覆盖该夹具，不代表系统 SAF 持久授权真实撤销。
-- **仍未完成**：系统 SAF 持久授权真实撤销、满盘、存储拔出、MediaStore pending/发布更新故障注入、相机抢占、录像中进程死亡/真实断电及实体机可播放性仍需验收，详见 `docs/CAMERA-CORE-QUALITY-PERFORMANCE-REPORT.md` §2.1、§2.3、§2.8。照片侧仅私有文件的“已发布未清账”恢复窗口已完成模拟器进程死亡验证，不扩大为录像恢复结论。
+- **仍未完成**：系统 SAF 持久授权真实撤销、满盘、存储拔出、MediaStore pending/发布更新故障注入、跨应用/实体机相机抢占、录像中进程死亡/真实断电及实体机可播放性仍需验收，详见 `docs/CAMERA-CORE-QUALITY-PERFORMANCE-REPORT.md` §2.1、§2.3、§2.8。照片侧仅私有文件的“已发布未清账”恢复窗口已完成模拟器进程死亡验证，不扩大为录像恢复结论。
 
 ### A5 照片 `.part` 生命周期闭环（核心改造已落地，真机待验收）
 
@@ -327,13 +328,13 @@
 | ID | 问题 | 现状 | 改法 |
 |---|---|---|---|
 | D1 | 尚未确定对外发布版本 | 已有 Git 仓库；构建脚本未声明库发布版本 | 由维护者确定首个版本及发布流程；不自行 commit、tag 或发布 |
-| D2 | 没有 CI | 无 `.github/`；本地 151 个 JVM 单测、lint 0 error／14 warning 和 Debug/Release 已验证 | GitHub Actions 执行 `scripts/verify-p0.sh jvm`，不得把本地结果写成已有 CI |
+| D2 | 没有 CI | 无 `.github/`；本地 152 个 JVM 单测、lint 0 error／16 warning 和 Debug/Release 已验证 | GitHub Actions 执行 `scripts/verify-p0.sh jvm`，不得把本地结果写成已有 CI |
 | D3 | 没有 API 兼容性护栏 | 无 `binary-compatibility-validator`、无 api dump | 加 `apiValidation {}` 生成 `api/camera-core.api`，CI 校验；`CameraCoreConfig` 等 data class 的构造签名即二进制 ABI，加字段就是 breaking |
 | D4 | 零日志 | `grep android.util.Log` → 0 命中；`runCatching{}.getOrNull()` 吞掉所有能力探测失败 | `CameraCoreConfig.debugLogging: Boolean` + 内部 `Logger` 接口；`runCatching` 改 `onFailure { log.w(...) }`；能力降级要能被宿主看到 |
 | D5（照片已完成，视频待办） | 中间态放在 `filesDir` | 照片 `.part` 与 journal 已迁至 `noBackupFilesDir/camera-core` 并迁移旧记录；AppPrivate 录像输出仍按初始实现使用 `filesDir` | 照片侧已完成；后续独立迁移 AppPrivate 录像中间态，避免把本批完成范围扩大到视频 |
 | D6（进行中） | 会话错误类型已补齐，其余分类待收敛 | 已有 `InUse` / `Disconnected` / `SessionLost` 及带 cause 的 `Timeout`；非 CameraX 异常仍可能归为 `BindFailed(attempts=0)` | 继续区分 provider 初始化和会话失败；调整 `BindFailed` 构造或新增公开分支前必须评估 JVM/源码兼容性 |
 | D7 | Manifest 强制给宿主加权限 | `AndroidManifest.xml:8-9` 声明 `CAMERA` + `RECORD_AUDIO`（还有 `WRITE/READ_EXTERNAL_STORAGE`），会被 manifest merger 提升进宿主 | 库只保留 `uses-feature`（`camera.any` / `camera.autofocus` / `microphone`，全部 `required=false`），权限由宿主按需声明 |
-| D8（进行中） | fake/契约与模拟器门面已覆盖，其余故障恢复和实体机仍需补齐 | 当前 151 个 JVM 单测；模拟器覆盖真实会话并发/关闭、录像/存储、50 张重绑、有序关闭、私有照片已发布未清账时的进程死亡恢复，以及独立进程测试 Provider 的打开拒绝/阻塞和迟到 fd 回收。录像中进程死亡、真实断电、系统 SAF 持久授权真实撤销、满盘、存储拔出、MediaStore 发布更新故障和厂商行为仍未覆盖 | 复用最小 gateway/fake 和共享测试调度器补门面编排；增加实体机及真实故障注入，不能用 JVM 或模拟器正常路径替代 |
+| D8（进行中） | fake/契约与模拟器门面已覆盖，其余故障恢复和实体机仍需补齐 | 当前 152 个 JVM 单测；模拟器覆盖真实会话并发/关闭、同进程 Camera2 竞争客户端导致的中断与恢复、录像/存储、50 张重绑、有序关闭、私有照片已发布未清账时的进程死亡恢复，以及独立进程测试 Provider 的打开拒绝/阻塞和迟到 fd 回收。录像中进程死亡、真实断电、跨应用/实体机相机抢占、系统 SAF 持久授权真实撤销、满盘、存储拔出、MediaStore 发布更新故障和厂商行为仍未覆盖 | 复用最小 gateway/fake 和共享测试调度器补门面编排；增加实体机及真实故障注入，不能用 JVM 或模拟器正常路径替代 |
 | D9 | 无性能基准 | 无打点 | 加 `CameraTimings`：`providerReady / extensionsResolved / capabilitiesRead / bound / firstFrame / shutterToPostview / shutterToSaved`，`debugLogging` 下以事件发出；配 Macrobenchmark 或真机脚本跑 p50/p95 |
 
 ---

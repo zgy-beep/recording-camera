@@ -100,6 +100,26 @@ class CameraStateMonitorTest {
     }
 
     @Test
+    fun `opening state with camera error interrupts and rejects later cached open`() = runTest {
+        val fixture = Fixture()
+        fixture.monitor.start(3L)
+        fixture.monitor.onCameraState(3L, CameraStateSnapshot(CameraStateKind.OPENING))
+        fixture.monitor.onCameraState(3L, CameraStateSnapshot(CameraStateKind.OPEN))
+
+        fixture.monitor.onCameraState(
+            3L,
+            CameraStateSnapshot(CameraStateKind.OPENING, CameraState.ERROR_CAMERA_IN_USE),
+        )
+        fixture.monitor.onCameraState(3L, CameraStateSnapshot(CameraStateKind.OPENING))
+        fixture.monitor.onCameraState(3L, CameraStateSnapshot(CameraStateKind.OPEN))
+
+        assertEquals(CameraStatus.INTERRUPTED, fixture.sink.state.status)
+        assertTrue(fixture.sink.state.error is CameraError.InUse)
+        assertEquals(1, fixture.interruptions.size)
+        assertTrue(fixture.sink.events.single() is CameraCoreEvent.SessionFailed)
+    }
+
+    @Test
     fun `detaching invalidates late camera callbacks`() = runTest {
         val fixture = Fixture()
         fixture.monitor.start(4L)

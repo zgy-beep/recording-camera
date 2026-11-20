@@ -44,6 +44,10 @@ internal class CameraStateMonitor(
     fun onCameraState(generation: Long, snapshot: CameraStateSnapshot) {
         val tracking = current?.takeIf { it.generation == generation } ?: return
         if (tracking.interrupted) return
+        if (snapshot.errorCode != null) {
+            interrupt(tracking, snapshot.toCameraError())
+            return
+        }
         when (snapshot.kind) {
             CameraStateKind.PENDING_OPEN, CameraStateKind.OPENING -> {
                 tracking.canAcceptOpen = true
