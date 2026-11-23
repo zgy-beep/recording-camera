@@ -46,6 +46,17 @@ internal object P0ProcessDeathProtocol {
     const val EXTRA_LENS = "lens"
     const val EXTRA_FILE_PATH = "filePath"
     const val EXTRA_PENDING = "pending"
+    const val EXTRA_DESTINATION = "destination"
+    const val DESTINATION_APP_PRIVATE = "appPrivate"
+    const val DESTINATION_MEDIA_STORE = "mediaStore"
+    const val GALLERY_RELATIVE_PATH = "Pictures/CameraCoreP0"
+
+    fun destination(message: Message): MediaDestination =
+        when (message.data.getString(EXTRA_DESTINATION)) {
+            DESTINATION_APP_PRIVATE -> MediaDestination.AppPrivate
+            DESTINATION_MEDIA_STORE -> MediaDestination.Gallery(GALLERY_RELATIVE_PATH)
+            else -> throw IllegalArgumentException("unknown process-death fixture destination")
+        }
 }
 
 class P0ProcessDeathFixtureService : Service() {
@@ -82,6 +93,7 @@ class P0ProcessDeathFixtureService : Service() {
     private fun publish(message: Message) {
         val replyTo = message.replyTo ?: return
         val capturedAt = message.data.getLong(P0ProcessDeathProtocol.EXTRA_CAPTURED_AT)
+        val destination = P0ProcessDeathProtocol.destination(message)
         val delegate = SinkPhotoSaveStore(this)
         val storage = object : PhotoSaveStore {
             override suspend fun findExisting(
@@ -118,7 +130,7 @@ class P0ProcessDeathFixtureService : Service() {
         scope.launch(Dispatchers.IO) {
             try {
                 val capture = queue.beginCapture(
-                    destination = MediaDestination.AppPrivate,
+                    destination = destination,
                     lens = CameraLens.BACK,
                     capturedAtMillis = capturedAt,
                 ).getOrThrow()
@@ -157,7 +169,7 @@ class P0ProcessDeathFixtureService : Service() {
                 }
             }
             try {
-                core.openForDeviceTest(deviceConfig())
+                core.openForDeviceTest(deviceConfig(P0ProcessDeathProtocol.destination(message)))
                 when (val event = withTimeout(30_000L) { recovery.await() }) {
                     is CameraCoreEvent.RecoveredPhoto -> {
                         val photo = event.photo

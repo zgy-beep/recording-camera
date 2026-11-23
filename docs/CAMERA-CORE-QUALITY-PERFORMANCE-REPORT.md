@@ -120,7 +120,7 @@
 **兼容性与剩余验收**：
 
 - 新增 `closeAndAwait` 与带默认实现的 `PhotoSink.findExisting` 属于向后兼容新增能力；既有 JVM 方法签名、配置构造和依赖未变。新照片的显示名包含完整 capture UUID，这是可观察的文件命名变化。
-- 2026-11-20 `P0ProcessDeathTest` 已在模拟器验证私有照片“目标已发布、journal 未清账”窗口的真实进程 kill、新进程恢复与持久去重；真实传感器拍摄中进程死亡、真实断电、MediaStore/SAF 查询或授权撤销仍未覆盖，不能据此宣称所有目的地或跨进程并发恢复已验收。
+- 2026-11-23 `P0ProcessDeathTest` 已在模拟器验证私有文件与 MediaStore 照片“目标已发布、journal 未清账”窗口的真实进程 kill、新进程恢复与持久去重；真实传感器拍摄中进程死亡、真实断电、SAF 照片恢复以及 MediaStore/SAF 查询故障或授权撤销仍未覆盖，不能据此宣称所有目的地或跨进程并发恢复已验收。
 - 拍前 journal 的同步 IO 仍在主线程，本批保持“先持久记账再拍”的顺序，没有把它提前伪装为完成；移出主线程属于 P1，必须另做异步时序改造和回归。
 
 ### 2.4 成品记录与事件语义
@@ -139,7 +139,7 @@
 
 **兼容性与边界**：没有新增/删除公开成员、事件分支或依赖；`state.error` 现在包含异步媒体失败，属于向后兼容的稳定修复，但其“最近失败”语义不能当作完整错误日志。共享即时通知仍可能丢事件，这是公开契约，不再宣称可靠投递。
 
-**仍需验收**：宿主索引落库与重启对账、后台/前台切换时订阅生命周期，以及 MediaStore/SAF 等其他目的地的进程死亡后目标查询。2026-11-20 已在真实门面验证私有照片的进程死亡后目标查询与 `RecoveredPhoto` 恢复；这不代表宿主持久索引、录像恢复或所有错误状态均已完成端到端验收。
+**仍需验收**：宿主索引落库与重启对账、后台/前台切换时订阅生命周期，以及 SAF 照片的进程死亡后目标查询。2026-11-23 已在真实门面验证私有文件与 MediaStore 照片的进程死亡后目标查询和 `RecoveredPhoto` 恢复；这不代表宿主持久索引、SAF 照片、录像恢复或所有错误状态均已完成端到端验收。
 
 ### 2.5 配置正确性
 
@@ -187,18 +187,18 @@
 
 **2026-11-06 本批完整验证**：`:camera-core:assembleDebug`、`:camera-core:testDebugUnitTest`、`:camera-core:lintDebug`、`:camera-core:assembleRelease` 均通过；146 个 JVM 单测，0 失败、0 跳过，lint 0 error、14 warning。`:camera-core:assembleDebugAndroidTest` 通过，`scripts/verify-p0.sh` 通过 `bash -n`。**无已连接设备，所有 instrumentation 与 2/8 小时耐久均未执行；P0 仍是发布阻断状态。**
 
-### 2.8 2026-11-16–20 设备回归与当前验证
+### 2.8 2026-11-16–23 设备回归与当前验证
 
 此前日期小节保留当时的审计和验证记录，当前状态以本节及 §7 为准。
 
 - **拍照重绑/关闭**：`PhotoCaptureGateway` 隔离 CameraX 快门；`PhotoCaptureController` 跟踪已接受但未回调的传感器请求。重绑在 `unbindAll()` 前等待这些回调，有序关闭在一个总预算内依次等待传感器、保存队列和录像 Finalize。新增 4 个 JVM 回归和 1 个真实拍照后有序关闭设备场景。
 - **会话状态竞态**：设备测试发现复用的 `CameraInfo` 会重放上一代 `OPEN/CLOSED`。现在在本轮绑定前安装 observer，读取当前状态源，并在状态流离开 `OPEN` 前拒绝缓存 `OPEN`；真实打开后的无错误 `CLOSED` 仍按断开处理。任何状态类型携带的 `StateError` 都先进入中断映射，避免 CameraX 以 `OPENING + ERROR_CAMERA_IN_USE` 报告重开失败时吞掉抢占。`CameraStateMonitorTest` 增至 8 例，覆盖缓存状态重放和 `OPENING` 携带错误的回归。
 - **真实会话验收（2026-11-17）**：新增 `P0SessionDeviceTest` 3 例。并发 `open/switchLens/open` 全部成功且最终回到后置 READY；打开中同步 `close()` 未阻塞主线程，在途 `open` 返回 `SessionClosed`，后续打开也被拒绝，状态保持 CLOSED；录像中修改码率要求重绑，返回 `InvalidState`，停止后的视频仍可播放。定向 XML 为 3 个测试、0 失败、0 跳过。
-- **完整本地验证（2026-11-20）**：152 个 JVM 单测通过（0 失败、0 错误、0 跳过），lint 0 error、16 warning，`assembleDebug` / `assembleRelease` 通过。
-- **照片进程死亡恢复（2026-11-20）**：新增 `P0ProcessDeathTest`，测试 APK 的 `:p0Crash` 独立进程使用真实 `PhotoSaveQueue`、`PendingPhotoJournal` 和私有文件存储发布 16×12 JPEG，并在发布后、journal 清账前暂停。父测试 kill 旧 PID，等待服务断连和自动重启，再由新 PID 创建 `CameraCore`、打开真实相机并恢复。验证同一文件名仅有一个可解码成品、元数据保持不变、`.part` 删除且磁盘 journal 清账。该测试覆盖私有照片的已发布未清账窗口，不是传感器拍摄中进程死亡、录像进程死亡或真实断电测试。
+- **完整本地验证（2026-11-23）**：152 个 JVM 单测通过（0 失败、0 错误、0 跳过），lint 0 error、16 warning，`assembleDebug` / `assembleRelease` 通过。
+- **照片进程死亡恢复（2026-11-23）**：`P0ProcessDeathTest` 使用测试 APK 的 `:p0Crash` 独立进程、真实 `PhotoSaveQueue`、`PendingPhotoJournal` 和私有文件或 MediaStore 存储发布 16×12 JPEG，并在发布后、journal 清账前暂停。父测试 kill 旧 PID，等待服务断连和自动重启，再由新 PID 创建 `CameraCore`、打开真实相机并恢复。验证同一显示名仅有一个可解码成品、元数据保持不变、`.part` 删除且磁盘 journal 清账；MediaStore 分支还检查 `content://` URI、无本地路径、非 pending 及尺寸和字节数。该测试覆盖私有文件与 MediaStore 照片的已发布未清账窗口，不是传感器拍摄中进程死亡、录像进程死亡或真实断电测试。
 - **Provider 故障恢复（2026-11-20）**：新增 `P0ProviderDeviceTest` 2 例。测试 APK 的 `:p0Provider` 独立进程 `DocumentsProvider` 分别注入打开 `SecurityException` 和有界阻塞；前者验证 `PermissionMissing`、文档回滚和零 fd 泄漏，后者验证 10 秒 `Timeout("allocate video output")`、释放后的迟到 fd 关闭及文档删除。两种故障后均由同一 Core 成功录制可播放视频，并核对写入打开/关闭次数。该结果只适用于独立进程测试 Provider，不是系统 SAF 持久授权真实撤销。
 - **相机竞争恢复（2026-11-20）**：新增 `P0CameraInterruptionDeviceTest`。同进程第二个 Camera2 客户端打开同一后置摄像头，相机服务真实逐出 CameraX 客户端；核心发出 `SessionFailed(InUse)` 并进入 `INTERRUPTED`，释放竞争客户端后自动重绑回 READY，同一 Core 随后录出可播放视频。设备回归先复现了 `OPENING` 携带 `ERROR_CAMERA_IN_USE` 被忽略的问题，新增 JVM 回归在修复前失败、修复后通过。该结果不覆盖跨应用优先级、后台切换或实体机抢占。
-- **模拟器设备场景**：Pixel9_API36（API 36）默认 `device` 实际执行 12 个短时场景，0 失败、0 错误、0 跳过，另有显式 soak 1 项按默认规则跳过。覆盖私有录像、MediaStore 录像、私有残片恢复、50 张／10 次重绑、拍照后有序关闭、上述 3 个会话场景、相机竞争恢复、照片进程死亡恢复及上述 2 个 Provider 故障场景。视频由 `MediaExtractor` 检查轨道，MediaStore 行非 pending、非空。额外连续三轮 50 张／10 次重绑专项通过；本批未新增耐久请求。
+- **模拟器设备场景**：Pixel 9 配置的 API 36 模拟器默认 `device` 实际执行 13 个短时场景，0 失败、0 错误、0 跳过，另有显式 soak 1 项按默认规则跳过。覆盖私有录像、MediaStore 录像、私有残片恢复、50 张／10 次重绑、拍照后有序关闭、上述 3 个会话场景、相机竞争恢复、私有文件与 MediaStore 照片进程死亡恢复及上述 2 个 Provider 故障场景。视频由 `MediaExtractor` 检查轨道，MediaStore 行非 pending、非空。额外连续三轮 50 张／10 次重绑专项通过；本批未新增耐久请求。
 - **短耐久**：65 秒完成 3 段，逐段验证并删除；fd 样本为 158→156→155，未出现持续增长。
 - **实际输出**：首次两小时请求前 3 段的 `MediaFormat` 样本为 720×1280（HD 竖幅），帧率标记 29–30，fd 为 159→157→156。测试请求 FHD/30，但模拟器实际不是 FHD；该样本不是两小时全程通过结论，更不能替代实体机 FHD 性能验收。
 - **两小时失败与首次取样修正**：首次 7200 秒请求在 15 分 30 秒退出，前 28 段完成并删除，第 29 次即时采样由基线 159 升至 229，不能计为通过。首次加入静默窗口后的 240 秒定向复现完成 7 段，fd 为 217→215→204→217→168→231→189，实际输出为 720×1280、13–22 fps；该结果只验证取样逻辑，不代表两小时通过。进一步将窗口限制为真实峰峰值不超过 2 后，另一次复测在第 4 段由基线 135 升至 170，仍超过原上限 32 而失败。
@@ -207,7 +207,7 @@
 - **修正后定向复测（2026-11-17）**：240 秒请求完成 7 段，逐段验证并删除；活跃 fd 为 188→186→192→187→188→187→189，关闭后为 110（打开后为 107）。实际输出为 720×1280、6–12 fps，XML 为 1 个测试、0 失败、0 跳过。该短测只验证新观测点，完整两小时结果见下项。
 - **两小时重跑通过（2026-11-17）**：Pixel9_API36（API 36）模拟器 10:39–12:40 执行 `soak 7200`，构建成功；XML 为 6 个测试、0 失败、0 错误、0 跳过，其中耐久耗时 7211.932 秒。按剩余时间切分共完成 192 段，编号连续，全部通过 `MediaExtractor` 视频轨道检查并逐段删除，累计验证 3,076,994,870 字节。各段停止前的活跃 fd 为 283–302（首段 301，最大增长 1），原始采样为 279–304；关闭后为 210，低于打开后的 218，均满足增长不超过 32 的预算。全部输出为 720×1280、7–12 fps，不是请求的 FHD/30。前后 `/data`、`/sdcard` 的 `df -h` 均为已用 1.2 GB、可用 4.4 GB、22%。这仅证明当前模拟器配置下两小时开发阻断通过，不证明 FHD/30 性能、8 小时耐久或实体机发布验收通过。
 
-这些结果覆盖模拟器正常 CameraX 绑定、存储路径、私有照片已发布未清账时的进程死亡恢复、独立进程测试 Provider 的打开拒绝/无响应超时和迟到 fd 回收，以及同进程 Camera2 竞争客户端导致的 `InUse` 中断与释放后恢复；不覆盖厂商 3A、系统 SAF 持久授权真实撤销、满盘、存储拔出、MediaStore 发布更新失败、真实传感器拍摄或录像中的进程死亡、真实断电、跨应用/实体机相机抢占或实体机性能。两小时仅完成上述模拟器验证，8 小时耐久及实体机发布验收仍未通过。
+这些结果覆盖模拟器正常 CameraX 绑定、存储路径、私有文件与 MediaStore 照片已发布未清账时的进程死亡恢复、独立进程测试 Provider 的打开拒绝/无响应超时和迟到 fd 回收，以及同进程 Camera2 竞争客户端导致的 `InUse` 中断与释放后恢复；不覆盖厂商 3A、系统 SAF 持久授权真实撤销、满盘、存储拔出、MediaStore 发布更新失败、真实传感器拍摄或录像中的进程死亡、真实断电、跨应用/实体机相机抢占或实体机性能。两小时仅完成上述模拟器验证，8 小时耐久及实体机发布验收仍未通过。
 
 ---
 
@@ -374,7 +374,7 @@ Gallery 当前先写临时文件，再复制到 MediaStore：`camera-core/src/ma
 
 ### P0：稳定，未完成不得扩展功能
 
-**当前状态（2026-11-20 核对）**：§2 核心实现与 JVM/fake 回归已落地，152 个 JVM 单测、lint、Debug/Release 通过。Pixel9_API36 模拟器的 12 个短时设备场景通过，覆盖正常绑定、真实会话并发/关闭、同进程 Camera2 竞争客户端导致的中断与恢复、私有/MediaStore 录像、残片恢复、拍照后有序关闭、50 张／10 次重绑、私有照片已发布未清账时的进程死亡恢复，以及独立进程测试 Provider 的打开拒绝/阻塞和迟到 fd 回收；完整两小时耐久也已通过，详见 §2.8。真实传感器拍摄或录像中的进程死亡、真实断电、系统 SAF 持久授权真实撤销、满盘、存储拔出、MediaStore 发布更新失败、跨应用/实体机相机抢占、厂商兼容性、8 小时耐久和实体机性能尚未通过。**不能把“代码完成”、两小时模拟器开发阻断通过或模拟器局部异常路径通过写成“P0 发布验收完成”。**
+**当前状态（2026-11-23 核对）**：§2 核心实现与 JVM/fake 回归已落地，152 个 JVM 单测、lint、Debug/Release 通过。Pixel 9 配置的 API 36 模拟器的 13 个短时设备场景通过，覆盖正常绑定、真实会话并发/关闭、同进程 Camera2 竞争客户端导致的中断与恢复、私有/MediaStore 录像、残片恢复、拍照后有序关闭、50 张／10 次重绑、私有文件与 MediaStore 照片已发布未清账时的进程死亡恢复，以及独立进程测试 Provider 的打开拒绝/阻塞和迟到 fd 回收；完整两小时耐久也已通过，详见 §2.8。真实传感器拍摄或录像中的进程死亡、真实断电、系统 SAF 持久授权真实撤销、满盘、存储拔出、MediaStore 发布更新失败、跨应用/实体机相机抢占、厂商兼容性、8 小时耐久和实体机性能尚未通过。**不能把“代码完成”、两小时模拟器开发阻断通过或模拟器局部异常路径通过写成“P0 发布验收完成”。**
 
 工作项：
 
@@ -452,14 +452,14 @@ Gallery 当前先写临时文件，再复制到 MediaStore：`camera-core/src/ma
 
 1. Finalize 永不返回、重复返回和跨 generation 迟到：已有 JVM fake 回归。
 2. close/open/switchLens 并发，主线程不阻塞，旧事件被隔离：已有 JVM 策略回归；`P0SessionDeviceTest` 已在模拟器真实门面验证并发打开/镜头切换、打开中同步关闭和迟到操作失效。
-3. 连拍中重绑，以及目标已发布但 journal 未清理时进程死亡：前者已有 50 张／10 次重绑设备回归；后者已有 JVM 恢复窗口测试和 `P0ProcessDeathTest` 真实进程 kill／重启恢复验证，当前仅覆盖私有照片，不覆盖传感器拍摄中或录像中的进程死亡。
+3. 连拍中重绑，以及目标已发布但 journal 未清理时进程死亡：前者已有 50 张／10 次重绑设备回归；后者已有 JVM 恢复窗口测试和 `P0ProcessDeathTest` 真实进程 kill／重启恢复验证，当前覆盖私有文件与 MediaStore 照片，不覆盖 SAF 照片、传感器拍摄中或录像中的进程死亡。
 4. 满盘、存储卸载/拔出、SAF 授权撤销、Provider 无响应、MediaStore 更新失败：错误映射和阻塞 Provider fake 已测；`P0ProviderDeviceTest` 已在模拟器通过独立进程测试 `DocumentsProvider` 验证打开拒绝、无响应软超时、文档回滚和迟到 fd 回收，并在故障后恢复可播放录像。系统 SAF 持久授权真实撤销、满盘、存储拔出和 MediaStore 发布更新失败仍需宿主/设备。
 5. 录像中停止进程，使用 MediaExtractor/ffprobe 检查文件：尚待真实宿主执行。
 6. 有条件时进行真实断电测试；不能用 force-stop 结果代替断电保证。
 7. 相机被其他应用抢占后，状态及时离开 READY，并按有限策略恢复：`P0CameraInterruptionDeviceTest` 已用同进程第二个 Camera2 客户端验证真实相机服务冲突、`InUse` 中断、释放后恢复和可播放录像；其他应用优先级、后台切换及实体机抢占仍待验收。
 8. `P0CaptureRebindTest` 执行 50 次真实拍照，每 5 张立即重绑，核对唯一 capture ID、成品和 `.part`；它**不是**进程死亡测试。
 
-`P0DeviceSmokeTest` 覆盖真实私有录像、MediaExtractor、MediaStore 发布和私有残片持久恢复；`P0ProcessDeathTest` 通过独立 `:p0Crash` 测试进程覆盖私有照片已发布未清账窗口的真实进程死亡恢复；`P0ProviderDeviceTest` 通过独立 `:p0Provider` 测试进程注入文档打开故障；`P0CameraInterruptionDeviceTest` 通过竞争 Camera2 客户端覆盖相机服务冲突与恢复。运行 `./scripts/verify-p0.sh device` 前先连接并授权设备；adb 不可用时用 `ADB=/path/to/adb` 指定。设备检查失败立即退出，不会退化为只跑 JVM。
+`P0DeviceSmokeTest` 覆盖真实私有录像、MediaExtractor、MediaStore 发布和私有残片持久恢复；`P0ProcessDeathTest` 通过独立 `:p0Crash` 测试进程覆盖私有文件与 MediaStore 照片已发布未清账窗口的真实进程死亡恢复；`P0ProviderDeviceTest` 通过独立 `:p0Provider` 测试进程注入文档打开故障；`P0CameraInterruptionDeviceTest` 通过竞争 Camera2 客户端覆盖相机服务冲突与恢复。运行 `./scripts/verify-p0.sh device` 前先连接并授权设备；adb 不可用时用 `ADB=/path/to/adb` 指定。设备检查失败立即退出，不会退化为只跑 JVM。
 
 ### 8.3 耐久与发布门槛
 

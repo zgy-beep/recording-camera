@@ -2,11 +2,13 @@ package com.recordingcamera.core
 
 import android.Manifest
 import android.content.ComponentName
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -14,7 +16,9 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.Process
+import android.provider.MediaStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
 import androidx.test.rule.GrantPermissionRule
 import com.recordingcamera.core.storage.PendingPhotoJournal
 import com.recordingcamera.core.storage.pendingCaptureDirectory
@@ -27,6 +31,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -39,7 +44,15 @@ class P0ProcessDeathTest {
     val cameraPermission: GrantPermissionRule = GrantPermissionRule.grant(Manifest.permission.CAMERA)
 
     @Test
-    fun publishedPhotoIsRecoveredOnceAfterRealProcessDeath() = runBlocking {
+    fun publishedPhotoIsRecoveredOnceAfterRealProcessDeath() =
+        verifyRecovery(P0ProcessDeathProtocol.DESTINATION_APP_PRIVATE)
+
+    @Test
+    @SdkSuppress(minSdkVersion = Build.VERSION_CODES.Q)
+    fun publishedMediaStorePhotoIsRecoveredOnceAfterRealProcessDeath() =
+        verifyRecovery(P0ProcessDeathProtocol.DESTINATION_MEDIA_STORE)
+
+    private fun verifyRecovery(destination: String) = runBlocking {
         val context = targetContext()
         assumeTrue("a back camera is required", CameraCore.isSupported(context, CameraLens.BACK))
         val capturedAt = System.currentTimeMillis()
@@ -54,6 +67,7 @@ class P0ProcessDeathTest {
                 replyTo = fixture.receiver
                 data = Bundle().apply {
                     putLong(P0ProcessDeathProtocol.EXTRA_CAPTURED_AT, capturedAt)
+                    putString(P0ProcessDeathProtocol.EXTRA_DESTINATION, destination)
                 }
             })
             val published = withTimeout(30_000L) { fixture.published.await() }
@@ -68,6 +82,7 @@ class P0ProcessDeathTest {
                 replyTo = fixture.receiver
                 data = Bundle().apply {
                     putString(P0ProcessDeathProtocol.EXTRA_DISPLAY_NAME, expectedName)
+                    putString(P0ProcessDeathProtocol.EXTRA_DESTINATION, destination)
                 }
             })
 
@@ -78,18 +93,14 @@ class P0ProcessDeathTest {
             assertEquals(16, recovered.width)
             assertEquals(12, recovered.height)
             assertEquals(0, recovered.pendingPhotos)
-            assertEquals(SCHEME_FILE, Uri.parse(recovered.uri).scheme)
-            val file = File(requireNotNull(recovered.filePath))
-            assertTrue("recovered photo is missing: $file", file.isFile && file.length() > 0L)
-            assertEquals(file.length(), recovered.sizeBytes)
-            val decoded = BitmapFactory.decodeFile(file.absolutePath)
-            assertNotNull("recovered output is not a decodable JPEG", decoded)
-            assertEquals(16, decoded.width)
-            assertEquals(12, decoded.height)
+            when (destination) {
+                P0ProcessDeathProtocol.DESTINATION_APP_PRIVATE ->
+                    assertPrivatePhoto(context, recovered)
+                P0ProcessDeathProtocol.DESTINATION_MEDIA_STORE ->
+                    assertMediaStorePhoto(context, recovered)
+                else -> throw AssertionError("unknown process-death fixture destination")
+            }
             assertFalse(File(pendingCaptureDirectory(context), "$expectedName.part").exists())
-            assertEquals(1, File(context.filesDir, "photos").listFiles { candidate ->
-                candidate.name == expectedName
-            }.orEmpty().size)
             assertTrue(freshJournal(context).load().none { it.displayName == expectedName })
         } finally {
             binding?.let { fixture ->
@@ -101,7 +112,7 @@ class P0ProcessDeathTest {
                 }
             }
             displayName?.let { name ->
-                File(context.filesDir, "photos/$name").delete()
+                deletePublishedPhoto(context, destination, name)
                 File(pendingCaptureDirectory(context), "$name.part").delete()
             }
             val journal = freshJournal(context)
@@ -109,9 +120,78 @@ class P0ProcessDeathTest {
                 it.displayName == displayName || it.capturedAtMillis == capturedAt
             }.forEach { entry ->
                 File(entry.temporaryPath).delete()
-                File(context.filesDir, "photos/${entry.displayName}").delete()
+                deletePublishedPhoto(context, destination, entry.displayName)
                 journal.remove(entry.id)
             }
+        }
+    }
+
+    private fun assertPrivatePhoto(context: Context, photo: RecoveredPublication) {
+        assertEquals(SCHEME_FILE, Uri.parse(photo.uri).scheme)
+        val file = File(requireNotNull(photo.filePath))
+        assertTrue("recovered photo is missing: $file", file.isFile && file.length() > 0L)
+        assertEquals(file.length(), photo.sizeBytes)
+        val decoded = BitmapFactory.decodeFile(file.absolutePath)
+        assertNotNull("recovered output is not a decodable JPEG", decoded)
+        assertEquals(16, decoded.width)
+        assertEquals(12, decoded.height)
+        assertEquals(1, File(context.filesDir, "photos").listFiles { candidate ->
+            candidate.name == photo.displayName
+        }.orEmpty().size)
+    }
+
+    private fun assertMediaStorePhoto(context: Context, photo: RecoveredPublication) {
+        val uri = Uri.parse(photo.uri)
+        assertEquals(ContentResolver.SCHEME_CONTENT, uri.scheme)
+        assertNull(photo.filePath)
+        context.contentResolver.query(
+            uri,
+            arrayOf(
+                MediaStore.Images.Media.IS_PENDING,
+                MediaStore.Images.Media.SIZE,
+                MediaStore.Images.Media.WIDTH,
+                MediaStore.Images.Media.HEIGHT,
+            ),
+            null,
+            null,
+            null,
+        ).use { cursor ->
+            assertNotNull("MediaStore must return the recovered photo", cursor)
+            assertTrue("MediaStore row is missing for $uri", cursor!!.moveToFirst())
+            assertEquals(1, cursor.count)
+            assertEquals(0, cursor.getInt(0))
+            assertEquals(photo.sizeBytes, cursor.getLong(1))
+            assertEquals(16, cursor.getInt(2))
+            assertEquals(12, cursor.getInt(3))
+        }
+        context.contentResolver.openInputStream(uri).use { input ->
+            assertNotNull("could not read the recovered MediaStore photo", input)
+            val decoded = BitmapFactory.decodeStream(input)
+            assertNotNull("recovered MediaStore output is not a decodable JPEG", decoded)
+            assertEquals(16, decoded.width)
+            assertEquals(12, decoded.height)
+        }
+        context.contentResolver.query(
+            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+            arrayOf(MediaStore.Images.Media._ID),
+            "${MediaStore.Images.Media.DISPLAY_NAME} = ?",
+            arrayOf(photo.displayName),
+            null,
+        ).use { cursor ->
+            assertNotNull("MediaStore must query the recovered display name", cursor)
+            assertEquals("photo was published more than once", 1, cursor!!.count)
+        }
+    }
+
+    private fun deletePublishedPhoto(context: Context, destination: String, displayName: String) {
+        if (destination == P0ProcessDeathProtocol.DESTINATION_MEDIA_STORE) {
+            context.contentResolver.delete(
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                "${MediaStore.Images.Media.DISPLAY_NAME} = ?",
+                arrayOf(displayName),
+            )
+        } else {
+            File(context.filesDir, "photos/$displayName").delete()
         }
     }
 
