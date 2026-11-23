@@ -43,6 +43,7 @@ internal class PhotoSaveQueue(
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val maxSaveAttempts: Int = 3,
+    private val orphanFileLister: ((File) -> List<File>)? = null,
     private val onEvent: (Event) -> Unit,
     private val onState: (pending: Int, queued: Int) -> Unit,
 ) {
@@ -392,16 +393,19 @@ internal class PhotoSaveQueue(
     }
 
     fun sweepOrphanFiles() {
-        val tracked = buildSet {
-            journal.load().forEach { add(canonicalPath(it.temporaryPath)) }
-            legacyJournalFile?.takeIf(File::isFile)?.let { file ->
-                PendingPhotoJournal(file).load().forEach { add(canonicalPath(it.temporaryPath)) }
-            }
-        }
         listOfNotNull(pendingDirectory, legacyPendingDirectory).forEach { directory ->
-            directory.listFiles { file -> file.isFile && file.name.endsWith(".part") }
-                ?.filterNot { canonicalPath(it.absolutePath) in tracked }
-                ?.forEach(File::delete)
+            val candidates = orphanFileLister?.invoke(directory)
+                ?: directory.listFiles { file -> file.isFile && file.name.endsWith(".part") }
+                    .orEmpty().toList()
+            // Capture records precede their files; reload after listing to include newly accepted work.
+            val tracked = buildSet {
+                journal.load().forEach { add(canonicalPath(it.temporaryPath)) }
+                legacyJournalFile?.takeIf(File::isFile)?.let { file ->
+                    PendingPhotoJournal(file).load().forEach { add(canonicalPath(it.temporaryPath)) }
+                }
+            }
+            candidates.filterNot { canonicalPath(it.absolutePath) in tracked }
+                .forEach(File::delete)
         }
     }
 

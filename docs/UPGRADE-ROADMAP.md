@@ -97,7 +97,7 @@
 
 - **已完成**：保存队列由每个 `CameraCore` 持有并跨重绑存活，重绑只替换轻量 `PhotoCaptureController`，不再重新启动恢复 worker。该实现不是跨多个 `CameraCore` 的全局单例。重绑在解绑前等待已接受的传感器回调，保存队列继续 draining。
 - **已完成**：journal 按路径在进程内共享，capture ID 的进程内认领阻止其他队列接管活跃任务；稳定 UUID、原目的地和 attempts 持久化，恢复先查询已发布成品，命中只补清理而不重复 `store()`。语义是至少一次处理 + 持久化去重，不是跨进程 exactly-once。
-- **回归测试**：`PhotoSaveQueueTest` 9 例覆盖跨 owner 去重、发布后 journal 未清理窗口和关闭超时接管；`PhotoCaptureControllerTest` 4 例覆盖传感器 draining、失败、超时和取消。
+- **回归测试**：`PhotoSaveQueueTest` 10 例覆盖跨 owner 去重、发布后 journal 未清理窗口、关闭超时接管及目录枚举期间新拍照不被孤儿清理误删的竞态；`PhotoCaptureControllerTest` 4 例覆盖传感器 draining、失败、超时和取消。
 - **2026-11-16 模拟器验证**：`P0CaptureRebindTest` 每组 5 张立即重绑，共 50 张，按完整 capture UUID 核对成品、失败与 `.part`；额外连续三轮通过，并验证拍照后有序关闭。它不是进程死亡测试，不能把被拒绝的快门计入成功。
 - **2026-11-23 进程死亡恢复验证**：`P0ProcessDeathTest` 分别在独立进程发布私有文件和 MediaStore 照片后、journal 清账前 kill 进程，重启后的新 `CameraCore` 从真实磁盘 journal 恢复；同一显示名仅有一个可解码成品，MediaStore 结果为非 pending 的 `content://` URI，`.part` 删除且 journal 清账。该结果不覆盖真实传感器拍摄中进程死亡、SAF 照片恢复或真实断电。
 
@@ -328,13 +328,13 @@
 | ID | 问题 | 现状 | 改法 |
 |---|---|---|---|
 | D1 | 尚未确定对外发布版本 | 已有 Git 仓库；构建脚本未声明库发布版本 | 由维护者确定首个版本及发布流程；不自行 commit、tag 或发布 |
-| D2 | 没有 CI | 无 `.github/`；本地 152 个 JVM 单测、lint 0 error／16 warning 和 Debug/Release 已验证 | GitHub Actions 执行 `scripts/verify-p0.sh jvm`，不得把本地结果写成已有 CI |
+| D2 | 没有 CI | 无 `.github/`；本地 153 个 JVM 单测、lint 0 error／16 warning 和 Debug/Release 已验证 | GitHub Actions 执行 `scripts/verify-p0.sh jvm`，不得把本地结果写成已有 CI |
 | D3 | 没有 API 兼容性护栏 | 无 `binary-compatibility-validator`、无 api dump | 加 `apiValidation {}` 生成 `api/camera-core.api`，CI 校验；`CameraCoreConfig` 等 data class 的构造签名即二进制 ABI，加字段就是 breaking |
 | D4 | 零日志 | `grep android.util.Log` → 0 命中；`runCatching{}.getOrNull()` 吞掉所有能力探测失败 | `CameraCoreConfig.debugLogging: Boolean` + 内部 `Logger` 接口；`runCatching` 改 `onFailure { log.w(...) }`；能力降级要能被宿主看到 |
 | D5（照片已完成，视频待办） | 中间态放在 `filesDir` | 照片 `.part` 与 journal 已迁至 `noBackupFilesDir/camera-core` 并迁移旧记录；AppPrivate 录像输出仍按初始实现使用 `filesDir` | 照片侧已完成；后续独立迁移 AppPrivate 录像中间态，避免把本批完成范围扩大到视频 |
 | D6（进行中） | 会话错误类型已补齐，其余分类待收敛 | 已有 `InUse` / `Disconnected` / `SessionLost` 及带 cause 的 `Timeout`；非 CameraX 异常仍可能归为 `BindFailed(attempts=0)` | 继续区分 provider 初始化和会话失败；调整 `BindFailed` 构造或新增公开分支前必须评估 JVM/源码兼容性 |
 | D7 | Manifest 强制给宿主加权限 | `AndroidManifest.xml:8-9` 声明 `CAMERA` + `RECORD_AUDIO`（还有 `WRITE/READ_EXTERNAL_STORAGE`），会被 manifest merger 提升进宿主 | 库只保留 `uses-feature`（`camera.any` / `camera.autofocus` / `microphone`，全部 `required=false`），权限由宿主按需声明 |
-| D8（进行中） | fake/契约与模拟器门面已覆盖，其余故障恢复和实体机仍需补齐 | 当前 152 个 JVM 单测；模拟器覆盖真实会话并发/关闭、同进程 Camera2 竞争客户端导致的中断与恢复、录像/存储、50 张重绑、有序关闭、私有文件与 MediaStore 照片已发布未清账时的进程死亡恢复，以及独立进程测试 Provider 的打开拒绝/阻塞和迟到 fd 回收。SAF 照片恢复、录像中进程死亡、真实断电、跨应用/实体机相机抢占、系统 SAF 持久授权真实撤销、满盘、存储拔出、MediaStore 发布更新故障和厂商行为仍未覆盖 | 复用最小 gateway/fake 和共享测试调度器补门面编排；增加实体机及真实故障注入，不能用 JVM 或模拟器正常路径替代 |
+| D8（进行中） | fake/契约与模拟器门面已覆盖，其余故障恢复和实体机仍需补齐 | 当前 153 个 JVM 单测；模拟器覆盖真实会话并发/关闭、同进程 Camera2 竞争客户端导致的中断与恢复、录像/存储、50 张重绑、有序关闭、私有文件与 MediaStore 照片已发布未清账时的进程死亡恢复，以及独立进程测试 Provider 的打开拒绝/阻塞和迟到 fd 回收。SAF 照片恢复、录像中进程死亡、真实断电、跨应用/实体机相机抢占、系统 SAF 持久授权真实撤销、满盘、存储拔出、MediaStore 发布更新故障和厂商行为仍未覆盖 | 复用最小 gateway/fake 和共享测试调度器补门面编排；增加实体机及真实故障注入，不能用 JVM 或模拟器正常路径替代 |
 | D9 | 无性能基准 | 无打点 | 加 `CameraTimings`：`providerReady / extensionsResolved / capabilitiesRead / bound / firstFrame / shutterToPostview / shutterToSaved`，`debugLogging` 下以事件发出；配 Macrobenchmark 或真机脚本跑 p50/p95 |
 
 ---

@@ -155,6 +155,32 @@ class PhotoSaveQueueTest {
     }
 
     @Test
+    fun `orphan sweep does not delete capture journalled during file listing`() = runTest {
+        lateinit var fixture: Fixture
+        lateinit var capture: PhotoSaveQueue.PreparedCapture
+        fixture = Fixture(
+            this,
+            orphanFileLister = { directory ->
+                capture = fixture.queue.beginCapture(
+                    MediaDestination.AppPrivate,
+                    CameraLens.BACK,
+                    1_700_000_000_000L,
+                ).getOrThrow()
+                capture.file.writeBytes(ByteArray(4))
+                directory.listFiles { file -> file.isFile && file.name.endsWith(".part") }
+                    .orEmpty().toList()
+            },
+        )
+
+        fixture.queue.sweepOrphanFiles()
+
+        assertTrue("a new capture must not become an orphan", capture.file.exists())
+        assertEquals(listOf(capture.entry.id), fixture.journal.load().map { it.id })
+        fixture.queue.abortCapture(capture)
+        fixture.queue.closeAndAwait(1_000L)
+    }
+
+    @Test
     fun `orderly close drains accepted work and rejects new captures`() = runTest {
         val fixture = Fixture(this)
         val gate = CompletableDeferred<Unit>()
@@ -272,6 +298,7 @@ class PhotoSaveQueueTest {
         legacyJournalFile: File? = null,
         legacyPendingDirectory: File? = null,
         maxItems: Int = 8,
+        orphanFileLister: ((File) -> List<File>)? = null,
     ) {
         val store = FakeStore()
         val events = mutableListOf<PhotoSaveQueue.Event>()
@@ -284,6 +311,7 @@ class PhotoSaveQueueTest {
             scope = scope,
             ioDispatcher = UnconfinedTestDispatcher(scope.testScheduler),
             maxSaveAttempts = 3,
+            orphanFileLister = orphanFileLister,
             onEvent = events::add,
             onState = { _, _ -> },
         ).apply { updateLimits(maxItems, 128L * 1024 * 1024) }

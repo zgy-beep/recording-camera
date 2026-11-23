@@ -95,7 +95,7 @@ capture() → PhotoSaveQueue.beginCapture（配额 + UUID + journal CAPTURED）
 - **稳定标识与持久去重**。完整 capture UUID 写入显示名，journal 保存原目的地与 attempts。恢复先查询目标是否已经发布；命中则只清理临时文件和 journal，不再次写目标。语义是“至少一次处理 + 持久化去重”，不是端到端 exactly-once。
 - **配额先占后放**。`PendingCaptureBudget.tryAcquire()` 失败直接返回 `QueueSaturated`。失败任务仍占用张数/字节配额，手动重试复用既有预留，不绕过上位限制；最多保存 3 次，最终失败明确上报并清理任务。
 - **保存严格串行且有界**。`ArrayDeque` + 单 worker，入队任务都必须先取得配额，不再使用无界 Channel。保存队列随 `CameraCore` 跨重绑存活；journal 进程内共享，capture ID 的进程内认领阻止另一队列重复接管活跃任务。
-- **失败路径不丢证据**。拍摄失败删除无效 `.part` 并清理 journal；可重试保存失败保留临时文件和记录。启动时只清理不被 journal 引用的 `.part` 孤儿，其他文件不动。
+- **失败路径不丢证据**。拍摄失败删除无效 `.part` 并清理 journal；可重试保存失败保留临时文件和记录。启动时先枚举 `.part` 候选，再重新读取 journal，只清理仍不被有效记录引用的孤儿，避免误删枚举期间新接收且已记账的照片；其他文件不动。
 - `CameraCore.close()` 非阻塞，并等待照片/录像清理 Job 后才取消共享 scope；挂起 `closeAndAwait(timeoutMillis)` 用同一总预算先等已接受拍照的传感器回调，再等照片保存队列和录像 Finalize。超时强制关闭 worker，未完成任务保留供后续 owner 恢复；重绑只等待传感器回调，不提前关闭保存队列。
 - journal 是带 tombstone 的 append-only TSV；当前格式 10 列（id/阶段/临时路径/显示名/时间戳/镜头/attempts/目的地类型/两个目的地参数），带 `\\ \t \n` 转义并兼容旧 6 列记录。压缩时才使用 `.tmp` + 重命名；无法读取的 journal 不阻塞新拍摄。
 
