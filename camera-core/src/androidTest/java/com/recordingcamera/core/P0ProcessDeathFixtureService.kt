@@ -49,12 +49,17 @@ internal object P0ProcessDeathProtocol {
     const val EXTRA_DESTINATION = "destination"
     const val DESTINATION_APP_PRIVATE = "appPrivate"
     const val DESTINATION_MEDIA_STORE = "mediaStore"
+    const val DESTINATION_DOCUMENT_TREE = "documentTree"
     const val GALLERY_RELATIVE_PATH = "Pictures/CameraCoreP0"
 
     fun destination(message: Message): MediaDestination =
         when (message.data.getString(EXTRA_DESTINATION)) {
             DESTINATION_APP_PRIVATE -> MediaDestination.AppPrivate
             DESTINATION_MEDIA_STORE -> MediaDestination.Gallery(GALLERY_RELATIVE_PATH)
+            DESTINATION_DOCUMENT_TREE -> MediaDestination.DocumentTree(
+                P0DocumentsProvider.treeUri(),
+                folderName = "P0ProcessDeath",
+            )
             else -> throw IllegalArgumentException("unknown process-death fixture destination")
         }
 }
@@ -121,7 +126,9 @@ class P0ProcessDeathFixtureService : Service() {
             pendingDirectory = pendingCaptureDirectory(this),
             storage = storage,
             scope = scope,
-            onEvent = {},
+            onEvent = { event ->
+                if (event is PhotoSaveQueue.Event.Failed) replyTo.send(failure(event.error))
+            },
             onState = { _, _ -> },
         )
         saves = queue

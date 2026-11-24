@@ -52,9 +52,16 @@ class P0ProcessDeathTest {
     fun publishedMediaStorePhotoIsRecoveredOnceAfterRealProcessDeath() =
         verifyRecovery(P0ProcessDeathProtocol.DESTINATION_MEDIA_STORE)
 
+    @Test
+    fun publishedDocumentTreePhotoIsRecoveredOnceAfterRealProcessDeath() =
+        verifyRecovery(P0ProcessDeathProtocol.DESTINATION_DOCUMENT_TREE)
+
     private fun verifyRecovery(destination: String) = runBlocking {
         val context = targetContext()
         assumeTrue("a back camera is required", CameraCore.isSupported(context, CameraLens.BACK))
+        if (destination == P0ProcessDeathProtocol.DESTINATION_DOCUMENT_TREE) {
+            documentProviderCall(context, P0DocumentsProvider.METHOD_RESET)
+        }
         val capturedAt = System.currentTimeMillis()
         var displayName: String? = null
         var fixturePid: Int? = null
@@ -98,6 +105,8 @@ class P0ProcessDeathTest {
                     assertPrivatePhoto(context, recovered)
                 P0ProcessDeathProtocol.DESTINATION_MEDIA_STORE ->
                     assertMediaStorePhoto(context, recovered)
+                P0ProcessDeathProtocol.DESTINATION_DOCUMENT_TREE ->
+                    assertDocumentTreePhoto(context, recovered)
                 else -> throw AssertionError("unknown process-death fixture destination")
             }
             assertFalse(File(pendingCaptureDirectory(context), "$expectedName.part").exists())
@@ -122,6 +131,9 @@ class P0ProcessDeathTest {
                 File(entry.temporaryPath).delete()
                 deletePublishedPhoto(context, destination, entry.displayName)
                 journal.remove(entry.id)
+            }
+            if (destination == P0ProcessDeathProtocol.DESTINATION_DOCUMENT_TREE) {
+                documentProviderCall(context, P0DocumentsProvider.METHOD_RESET)
             }
         }
     }
@@ -183,17 +195,51 @@ class P0ProcessDeathTest {
         }
     }
 
+    private fun assertDocumentTreePhoto(context: Context, photo: RecoveredPublication) {
+        val uri = Uri.parse(photo.uri)
+        assertEquals(ContentResolver.SCHEME_CONTENT, uri.scheme)
+        assertNull(photo.filePath)
+        context.contentResolver.openAssetFileDescriptor(uri, "r").use { descriptor ->
+            assertNotNull("could not read the recovered document size", descriptor)
+            assertEquals(photo.sizeBytes, descriptor!!.length)
+        }
+        context.contentResolver.openInputStream(uri).use { input ->
+            assertNotNull("could not read the recovered document", input)
+            val decoded = BitmapFactory.decodeStream(input)
+            assertNotNull("recovered document output is not a decodable JPEG", decoded)
+            assertEquals(16, decoded.width)
+            assertEquals(12, decoded.height)
+        }
+        val snapshot = documentProviderCall(context, P0DocumentsProvider.METHOD_SNAPSHOT)
+        assertEquals(
+            "photo was published more than once",
+            listOf(photo.displayName),
+            snapshot.getStringArrayList(P0DocumentsProvider.EXTRA_DOCUMENTS).orEmpty(),
+        )
+    }
+
     private fun deletePublishedPhoto(context: Context, destination: String, displayName: String) {
-        if (destination == P0ProcessDeathProtocol.DESTINATION_MEDIA_STORE) {
-            context.contentResolver.delete(
+        when (destination) {
+            P0ProcessDeathProtocol.DESTINATION_MEDIA_STORE -> context.contentResolver.delete(
                 MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
                 "${MediaStore.Images.Media.DISPLAY_NAME} = ?",
                 arrayOf(displayName),
             )
-        } else {
-            File(context.filesDir, "photos/$displayName").delete()
+            P0ProcessDeathProtocol.DESTINATION_APP_PRIVATE ->
+                File(context.filesDir, "photos/$displayName").delete()
+            P0ProcessDeathProtocol.DESTINATION_DOCUMENT_TREE -> Unit
+            else -> throw AssertionError("unknown process-death fixture destination")
         }
     }
+
+    private fun documentProviderCall(context: Context, method: String): Bundle = requireNotNull(
+        context.contentResolver.call(
+            Uri.parse("content://${P0DocumentsProvider.AUTHORITY}"),
+            method,
+            null,
+            null,
+        ),
+    ) { "provider returned no result for $method" }
 
     private suspend fun bindFixture(context: Context): FixtureBinding {
         val connected = CompletableDeferred<IBinder>()

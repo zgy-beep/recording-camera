@@ -2,6 +2,7 @@ package com.recordingcamera.core.storage
 
 import android.content.ContentResolver
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.DocumentsContract
 import com.recordingcamera.core.CameraError
@@ -91,12 +92,13 @@ internal class DocumentTreePhotoSink(
             ?: return@withContext null
         val size = sourceLength(resolver, uri)
         if (size == 0L) return@withContext null
+        val (width, height) = imageSize(resolver, uri)
         SavedPhoto(
             uri = uri,
             displayName = displayName,
             sizeBytes = size.coerceAtLeast(0L),
-            width = 0,
-            height = 0,
+            width = width,
+            height = height,
             capturedAtMillis = capturedAtMillis,
             lens = lens,
         )
@@ -110,6 +112,14 @@ internal class DocumentTreePhotoSink(
     private fun sourceLength(resolver: ContentResolver, uri: Uri): Long =
         runCatching { resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L }
             .getOrDefault(0L)
+
+    private fun imageSize(resolver: ContentResolver, uri: Uri): Pair<Int, Int> {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { input ->
+            BitmapFactory.decodeStream(input, null, options)
+        }
+        return options.outWidth.coerceAtLeast(0) to options.outHeight.coerceAtLeast(0)
+    }
 
     private fun findOrCreateFolder(resolver: ContentResolver): Uri {
         val treeUri = destination.treeUri

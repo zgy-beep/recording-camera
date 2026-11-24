@@ -166,7 +166,7 @@ start() → 返回“已接受” → Preparing → 后台 Executor 分配输出
 - 成品在成功事件之前已经写入目标，实际目标是成品事实来源；照片 journal 只负责未完成任务恢复，成功后移除。核心不维护完整成品索引或默认 outbox，需要完整历史的宿主自行持久化或查询目标，并在重启后创建新核心恢复未完成任务。
 - 变焦的窄更新（只改 `zoomRatio`）是刻意的：全量 `publish()` 会让每一帧重组整个画面。
 
-## 11. 测试地图（152 个 JVM 单测，2026-11-20 实际执行）
+## 11. 测试地图（153 个 JVM 单测，2026-11-23 实际执行）
 
 | 文件 | 锁定的行为 |
 | --- | --- |
@@ -197,9 +197,9 @@ start() → 返回“已接受” → Preparing → 后台 Executor 分配输出
 
 共享 `testing/FakeCoreStateSink` 与门面使用同一 `projectEvent()`，统一状态与事件观测；Controller 和照片保存队列的 IO 调度器与所属 `runTest` 使用同一个 `TestScheduler`，超时和看门狗使用虚拟时间，不用 `Thread.sleep()` 等待异步结果。
 
-设备测试位于 `src/androidTest`：`P0DeviceSmokeTest` 覆盖真实录像、MediaStore 发布和残片恢复；`P0CaptureRebindTest` 每组 5 张立即重绑，共 50 张，并验证已接受拍照后的有序关闭；`P0SessionDeviceTest` 覆盖真实门面的并发打开/镜头切换、打开中同步关闭和录像中拒绝重绑；`P0ProcessDeathTest` 使用测试 APK 的 `:p0Crash` 独立进程和真实磁盘 journal，在私有文件或 MediaStore 照片已发布但未清账时 kill 进程，再由重启后的新进程与 `CameraCore` 验证按稳定 ID 去重恢复。journal 的 `create()` 共享与活跃 capture 认领仍是进程内边界，测试通过独立磁盘实例核对清账，不把它解释为跨进程互斥锁。`P0ProviderDeviceTest` 使用测试 APK 的 `:p0Provider` 独立进程 `DocumentsProvider`，通过真实 `DocumentsContract` 注入打开拒绝和有界阻塞，分别检查 `PermissionMissing`、10 秒分配软超时、文档回滚、写入 fd 关闭及同一 Core 恢复可播放录像；该夹具不代表系统 SAF 持久授权真实撤销。`P0SoakTest` 必须显式传入 `soakSeconds`，逐段检查视频轨道、记录实际分辨率/帧率和 fd 趋势，并删除已验证分段。CameraX Finalize 后 `Recorder` 可继续持有编码器，fd 静默也不代表资源已经释放；因此在每段停止前的活跃编码阶段于 10 秒上限内等待 fd 连续 1 秒波动不超过 2，相对首段的允许增长仍为 32。关闭后另等 fd 在 10 秒内回到相对打开后同一预算并静默，避免把异步回收误报为释放完成。统一入口是 `scripts/verify-p0.sh` 的 `device` / `soak <seconds>`。2026-11-23 Pixel 9 配置的 API 36 模拟器的 13 个短时设备场景通过，默认 `device` 中显式 soak 1 项跳过；65 秒短耐久完成 3 段，fd 为 158→156→155。额外连续三轮 50 张／10 次重绑专项也通过。首次两小时请求在第 29 次即时 fd 采样时失败。2026-11-17 新观测点的 240 秒／7 段定向复测通过，活跃 fd 为 186–192，关闭后为 110（打开后为 107）。随后完整 7200 秒重跑完成 192 段，全部轨道验证并删除；活跃 fd 为 283–302（首段 301），关闭后为 210（打开后为 218），实际输出均为 720×1280、7–12 fps。同次 6 项设备测试 0 失败、0 跳过，两小时模拟器开发阻断通过；8 小时耐久和实体机验收仍未完成。
+设备测试位于 `src/androidTest`：`P0DeviceSmokeTest` 覆盖真实录像、MediaStore 发布和残片恢复；`P0CaptureRebindTest` 每组 5 张立即重绑，共 50 张，并验证已接受拍照后的有序关闭；`P0SessionDeviceTest` 覆盖真实门面的并发打开/镜头切换、打开中同步关闭和录像中拒绝重绑；`P0ProcessDeathTest` 使用测试 APK 的 `:p0Crash` 独立进程和真实磁盘 journal，在私有文件、MediaStore 或独立测试 Provider 的 SAF 照片已发布但未清账时 kill 进程，再由重启后的新进程与 `CameraCore` 验证按稳定 ID 去重恢复。journal 的 `create()` 共享与活跃 capture 认领仍是进程内边界，测试通过独立磁盘实例核对清账，不把它解释为跨进程互斥锁。`P0ProviderDeviceTest` 使用测试 APK 的 `:p0Provider` 独立进程 `DocumentsProvider`，通过真实 `DocumentsContract` 注入打开拒绝和有界阻塞，分别检查 `PermissionMissing`、10 秒分配软超时、文档回滚、写入 fd 关闭及同一 Core 恢复可播放录像；该夹具不代表系统 SAF 持久授权真实撤销。`P0SoakTest` 必须显式传入 `soakSeconds`，逐段检查视频轨道、记录实际分辨率/帧率和 fd 趋势，并删除已验证分段。CameraX Finalize 后 `Recorder` 可继续持有编码器，fd 静默也不代表资源已经释放；因此在每段停止前的活跃编码阶段于 10 秒上限内等待 fd 连续 1 秒波动不超过 2，相对首段的允许增长仍为 32。关闭后另等 fd 在 10 秒内回到相对打开后同一预算并静默，避免把异步回收误报为释放完成。统一入口是 `scripts/verify-p0.sh` 的 `device` / `soak <seconds>`。2026-11-24 Pixel 9 配置的 API 36 模拟器的 14 个短时设备场景通过（XML 共 15 项，0 失败、0 错误），默认 `device` 中显式 soak 1 项跳过；65 秒短耐久完成 3 段，fd 为 158→156→155。额外连续三轮 50 张／10 次重绑专项也通过。首次两小时请求在第 29 次即时 fd 采样时失败。2026-11-17 新观测点的 240 秒／7 段定向复测通过，活跃 fd 为 186–192，关闭后为 110（打开后为 107）。随后完整 7200 秒重跑完成 192 段，全部轨道验证并删除；活跃 fd 为 283–302（首段 301），关闭后为 210（打开后为 218），实际输出均为 720×1280、7–12 fps。同次 6 项设备测试 0 失败、0 跳过，两小时模拟器开发阻断通过；8 小时耐久和实体机验收仍未完成。
 
-仍未通过验收：跨应用/实体机相机抢占后的断开与有限退避恢复、绑定降级路径、厂商 Camera2/3A 行为、系统 SAF 持久授权真实撤销、满盘、存储拔出、MediaStore 发布更新失败、真实传感器拍摄或录像中的进程死亡、真实断电，以及中低端和高端实体机性能。`P0CameraInterruptionDeviceTest` 已在模拟器验证同进程 Camera2 竞争客户端导致的 `InUse` 中断、释放后自动恢复和同一 Core 可播放录像；私有文件与 MediaStore 照片的已发布未清账恢复窗口和独立进程测试 Provider 的故障回收也已验证，但均不代表上述剩余场景已覆盖。
+仍未通过验收：跨应用/实体机相机抢占后的断开与有限退避恢复、绑定降级路径、厂商 Camera2/3A 行为、系统 SAF 持久授权真实撤销、满盘、存储拔出、MediaStore 发布更新失败、真实传感器拍摄或录像中的进程死亡、真实断电，以及中低端和高端实体机性能。`P0CameraInterruptionDeviceTest` 已在模拟器验证同进程 Camera2 竞争客户端导致的 `InUse` 中断、释放后自动恢复和同一 Core 可播放录像；私有文件、MediaStore 和独立测试 Provider 的 SAF 照片的已发布未清账恢复窗口（含实际宽高和字节数）以及独立进程测试 Provider 的故障回收也已验证，但均不代表上述剩余场景已覆盖。
 
 ## 12. 后续可扩展点
 
