@@ -49,9 +49,11 @@ import java.io.File
 import java.util.concurrent.Executor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -297,7 +299,7 @@ class CameraCore(
             if (!sessionGate.isCurrent(generation)) throw CameraError.SessionClosed()
             detachCameraStateObserver()
             detachControllers()
-            runCatching { provider?.unbindAll() }
+            unbindSession()
 
             val cameraProvider = obtainProvider(config)
             if (!sessionGate.isCurrent(generation)) throw CameraError.SessionClosed()
@@ -311,6 +313,24 @@ class CameraCore(
             if (!sessionGate.isCurrent(generation)) throw CameraError.SessionClosed()
             Result.success(Unit)
         } catch (cancellation: CancellationException) {
+            if (sessionGate.isCurrent(generation)) {
+                sessionGate.begin()
+                recoveryJob?.cancel()
+                recoveryJob = null
+                detachCameraStateObserver()
+                detachControllers()
+                unbindSession()
+                _state.update {
+                    it.copy(
+                        status = CameraStatus.IDLE,
+                        capabilities = null,
+                        availableUseCases = emptySet(),
+                        torchEnabled = false,
+                        activeExtension = null,
+                        error = null,
+                    )
+                }
+            }
             throw cancellation
         } catch (error: CameraError) {
             if (!sessionGate.isCurrent(generation)) {
@@ -327,6 +347,8 @@ class CameraCore(
     }
 
     companion object {
+
+        private const val DEFAULT_CLOSE_TIMEOUT_MILLIS = 10_000L
 
         /**
          * Permissions the core needs for the requested feature set.
@@ -361,15 +383,11 @@ class CameraCore(
             }
     }
 
-    private var cleanupJobs: List<Job> = emptyList()
     private var orderlyCloseResult: kotlinx.coroutines.CompletableDeferred<Boolean>? = null
 
+    /** Rejects new work immediately and starts bounded, asynchronous photo and video draining. */
     override fun close() {
-        if (closed) return
-        prepareClose()
-        val videoCleanup = video?.close()
-        val photoCleanup = photoSaves.close()
-        finishClose(listOfNotNull(videoCleanup, photoCleanup))
+        beginOrderlyClose(DEFAULT_CLOSE_TIMEOUT_MILLIS)
     }
 
     /**
@@ -377,7 +395,7 @@ class CameraCore(
      * one total budget. Returns false on timeout; forced cleanup continues and unfinished photos
      * remain journalled. Cancellation of the caller does not cancel the shared close operation.
      */
-    suspend fun closeAndAwait(timeoutMillis: Long = 10_000L): Boolean {
+    suspend fun closeAndAwait(timeoutMillis: Long = DEFAULT_CLOSE_TIMEOUT_MILLIS): Boolean {
         require(timeoutMillis >= 0L) { "timeoutMillis must be non-negative" }
         val completion = withContext(Dispatchers.Main.immediate) { beginOrderlyClose(timeoutMillis) }
         return withTimeoutOrNull(timeoutMillis) { completion.await() } ?: false
@@ -399,31 +417,21 @@ class CameraCore(
         orderlyCloseResult?.let { return it }
         val result = kotlinx.coroutines.CompletableDeferred<Boolean>()
         orderlyCloseResult = result
-        if (closed) {
-            if (cleanupJobs.isEmpty()) {
-                result.complete(true)
-            } else {
-                val remaining = java.util.concurrent.atomic.AtomicInteger(cleanupJobs.size)
-                cleanupJobs.forEach { job ->
-                    job.invokeOnCompletion {
-                        if (remaining.decrementAndGet() == 0) result.complete(true)
-                    }
-                }
-            }
-            return result
-        }
 
         prepareClose()
         val videoController = video
         val photoController = photo
         var photoCleanup: Job? = null
-        scope.launch {
+        scope.launch(Dispatchers.Main) {
             var forcedVideoCleanup: Job? = null
             val completed = withTimeoutOrNull(timeoutMillis) {
+                val videoFinished = async(start = CoroutineStart.UNDISPATCHED) {
+                    videoController?.closeAndAwait(timeoutMillis) ?: true
+                }
                 val capturesDrained = photoController?.closeAndAwait(timeoutMillis) ?: true
                 photoCleanup = photoSaves.close()
-                val videoCompleted = videoController?.closeAndAwait(timeoutMillis) ?: true
                 photoCleanup?.join()
+                val videoCompleted = videoFinished.await()
                 capturesDrained && videoCompleted
             } ?: false
             if (!completed) {
@@ -440,13 +448,10 @@ class CameraCore(
     private fun finishClose(cleanups: List<Job>) {
         zoom?.close()
         detachControllers()
+        unbindSession()
         runCatching { lifecycleOwner.destroy() }
-        val cameraProvider = provider
-        mainExecutor.execute { runCatching { cameraProvider?.unbindAll() } }
         provider = null
-        session = null
         _state.update { it.copy(status = CameraStatus.CLOSED, video = VideoState.Idle) }
-        cleanupJobs = cleanups
         if (cleanups.isEmpty()) {
             scope.cancel()
         } else {
@@ -532,7 +537,7 @@ class CameraCore(
             focusCallback = focusController.captureCallback,
         )
         if (!sessionGate.isCurrent(generation)) {
-            cameraProvider.unbindAll()
+            bound.unbind(cameraProvider)
             throw CameraError.SessionClosed()
         }
         session = bound
@@ -671,10 +676,15 @@ class CameraCore(
         if (!sessionGate.isCurrent(generation)) return
         detachCameraStateObserver()
         detachControllers()
-        runCatching { provider?.unbindAll() }
-        session = null
+        unbindSession()
         _state.update { it.copy(status = CameraStatus.FAILED, error = error) }
         _events.tryEmit(CameraCoreEvent.SessionFailed(error))
+    }
+
+    private fun unbindSession() {
+        val bound = session ?: return
+        session = null
+        provider?.let { currentProvider -> runCatching { bound.unbind(currentProvider) } }
     }
 
     // ------------------------------------------------------------------------------------ preview

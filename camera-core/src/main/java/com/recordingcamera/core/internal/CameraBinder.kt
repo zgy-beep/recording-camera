@@ -42,7 +42,11 @@ internal class CameraBinder(private val context: Context) {
         val analysis: ImageAnalysis?,
         val videoCapture: VideoCapture<Recorder>?,
         val useCases: Set<CoreUseCase>,
-    )
+    ) {
+        fun unbind(provider: ProcessCameraProvider) {
+            provider.unbind(*listOfNotNull(preview, imageCapture, analysis, videoCapture).toTypedArray())
+        }
+    }
 
     suspend fun bind(
         provider: ProcessCameraProvider,
@@ -133,7 +137,7 @@ internal class CameraBinder(private val context: Context) {
                 )
             } catch (error: Throwable) {
                 lastError = error
-                runCatching { provider.unbindAll() }
+                runCatching { provider.unbind(*useCases.toTypedArray()) }
             }
         }
 

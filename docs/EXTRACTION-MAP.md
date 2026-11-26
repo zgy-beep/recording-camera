@@ -35,7 +35,7 @@
 | --- | --- | --- |
 | `services/VideoRecorderService.kt`（992 行） | 录像状态机、输出分配、事件处理、收尾等待 | `video/VideoRecordingController.kt` |
 | `services/VideoStabilizationPolicy.kt` | 防抖包络判断（UHD/60fps → FHD/30） | `video/VideoStabilizationPolicy.kt`（`Decision` 增加 `unsatisfied`，让 `REQUIRE` 能明确失败） |
-| `VideoRecorderService` 输出构建（三个分支） | SAF / MediaStore / 私有目录 | `video/VideoOutputFactory.kt` 的 `AllocatedVideoOutput` 三实现，善后逻辑统一 |
+| `VideoRecorderService` 输出构建（三个分支） | SAF / MediaStore / 私有目录 | `video/VideoOutputFactory.kt` 的 `AllocatedVideoOutput` 统一收尾，Android 10+ 的相册录像使用核心持有的 pending 行和 fd |
 | `VideoRecorderService.CameraControl` | 变焦/对焦/手电所有权 | 拆到 `zoom/ZoomController`、`focus/FocusController`、`CameraCore.setTorch` |
 
 ## 未搬的部分及原因
@@ -54,7 +54,7 @@
 5. 新增：`lastPhoto`/`lastVideo` 状态、`updateRotation()`、录制时长/体积上限自动停止、录像收尾看门狗、镜头切换保留倍率。
 6. 照片保存队列随每个 `CameraCore` 跨重绑存活，重绑只替换 CameraX 快门边界，不再重建保存 worker 或重复恢复 journal；多个 `CameraCore` 之间由同路径 journal 和 capture ID 的进程内认领协调。
 7. 每次拍摄以完整 UUID 作为稳定标识并写入显示名，journal 持久化目的地与 attempts；恢复先查询已发布成品再决定是否重投，实现“至少一次处理 + 持久化去重”，不宣称端到端 exactly-once。
-8. 照片中间文件与 journal 从 `filesDir` 迁至 `noBackupFilesDir/camera-core`，启动时迁移旧记录并清理未被引用的 `.part` 孤儿；同步 `close()` 非阻塞，`closeAndAwait()` 统一等待照片和录像收尾。
+8. 照片中间文件与 journal 从 `filesDir` 迁至 `noBackupFilesDir/camera-core`，启动时迁移旧记录并清理未被引用的 `.part` 孤儿。同步 `close()` 启动有序收尾，`closeAndAwait()` 等待同一个结果。
 9. 成品在成功事件前已写入目标；`events` 是无重放、有限缓冲的即时通知，不承担可靠历史。核心不恢复原 `photo_index.json`，也不默认增加 outbox；需要完整媒体索引的宿主自行持久化或查询目标，重启后驱动未完成任务恢复。
 10. 变焦只在硬件 Future 成功后确认提交值，失败或超时允许重试最新值；对焦 Camera2 回调不直接修改状态，使用当前会话 AF 基线隔离重绑初期缓存终态。
 11. 标准管线闪光与录像码率变化走串行化重绑；旋转源变化即时同步 Preview/ImageCapture 和空闲 VideoCapture，不把修改配置字段当成硬件已生效。

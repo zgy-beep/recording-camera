@@ -8,17 +8,30 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import androidx.camera.core.CameraSelector
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.Recorder
+import androidx.camera.video.VideoCapture
+import androidx.core.content.ContextCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.rule.GrantPermissionRule
 import com.recordingcamera.core.storage.QuarantinedVideoStore
+import com.recordingcamera.core.util.SimpleLifecycleOwner
+import com.recordingcamera.core.util.awaitValue
 import com.recordingcamera.core.video.AppPrivateOutput
+import com.recordingcamera.core.video.CameraXVideoRecordingGateway
 import com.recordingcamera.core.video.MediaExtractorVideoOutputValidator
+import com.recordingcamera.core.video.VideoOutputFactory
+import com.recordingcamera.core.video.VideoRecordingEvent
+import com.recordingcamera.core.video.VideoRecordingHandle
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -84,6 +97,57 @@ class P0DeviceSmokeTest {
         } finally {
             withContext(Dispatchers.Main) { core.close() }
             saved?.let { deleteVideo(context, it) }
+        }
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = Build.VERSION_CODES.Q)
+    fun cameraXFinalizeLeavesMediaStorePendingUntilCorePublishes() = runBlocking {
+        val context = targetContext()
+        assumeCamera(context)
+        val resolver = context.contentResolver
+        val owner = SimpleLifecycleOwner()
+        val provider = ProcessCameraProvider.getInstance(context).awaitValue(10_000L, "camera provider")
+        val capture = VideoCapture.withOutput(Recorder.Builder().build())
+        val gateway = CameraXVideoRecordingGateway(context, capture)
+        val output = VideoOutputFactory.allocate(
+            context, MediaDestination.Gallery("Movies/CameraCoreP0"), "p0-pending-${UUID.randomUUID()}.mp4",
+        )
+        val started = CompletableDeferred<Unit>()
+        val finalized = CompletableDeferred<VideoRecordingEvent.Finalize>()
+        var recording: VideoRecordingHandle? = null
+        var uri = output.expectedUri
+        fun pending(row: Uri): Int = requireNotNull(
+            resolver.query(row, arrayOf(MediaStore.Video.Media.IS_PENDING), null, null, null),
+        ).use { cursor ->
+            assertTrue("missing MediaStore row", cursor.moveToFirst())
+            cursor.getInt(0)
+        }
+        try {
+            withContext(Dispatchers.Main) {
+                owner.resume()
+                provider.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, capture)
+                recording = gateway.start(output.options, false, ContextCompat.getMainExecutor(context)) { event ->
+                    if (event is VideoRecordingEvent.Status && event.durationMillis >= 500L) started.complete(Unit)
+                    if (event is VideoRecordingEvent.Finalize) finalized.complete(event)
+                }
+            }
+            withTimeout(30_000L) { started.await() }
+            withContext(Dispatchers.Main) { recording?.stop() }
+            val event = withTimeout(25_000L) { finalized.await() }
+            uri = requireNotNull(output.expectedUri ?: event.outputUri)
+            assertEquals(0, event.errorCode)
+            assertEquals("CameraX must leave publication to the core", 1, pending(uri))
+            assertTrue(MediaExtractorVideoOutputValidator(context).isPlayable(output, event.outputUri))
+            output.finalize(true, event.outputUri)
+            assertEquals(0, pending(uri))
+        } finally {
+            withContext(Dispatchers.Main) {
+                recording?.close()
+                provider.unbind(capture)
+                owner.destroy()
+            }
+            output.finalize(false, uri)
         }
     }
 

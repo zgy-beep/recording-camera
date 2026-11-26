@@ -55,7 +55,7 @@
 
 **2026-11-03 本批已落地（源码 + JVM fake 验证）**：
 
-1. Finalize、主动停止、会话关闭和超时统一进入幂等 `finish()`：`camera-core/src/main/java/com/recordingcamera/core/video/VideoRecordingController.kt:344`。
+1. Finalize、主动停止、会话关闭和超时统一进入 `VideoRecordingController.finish()` 的幂等收尾。
 2. 每次录制使用 recording generation；重复或迟到的 Finalize 不得清理、失败或发布下一代录制。
 3. 看门狗只武装一次；超时后关闭 recording、隔离输出并允许再次录像，不再只把状态改回 `Idle`。
 4. 同步 `close()` 不在主线程等待 Finalize；输出验证与收尾在 IO 调度器执行，Controller 内部挂起 `closeAndAwait(timeout)` 覆盖有序等待和总超时。
@@ -75,8 +75,8 @@
 
 **仍需后续完成**：
 
-- 对外 `CameraCore.closeAndAwait()` 已统一接入已接受拍照的传感器回调、照片保存队列和录像 Finalize draining，当前契约见 §2.8；同步 `close()` 仍保持非阻塞。公开门面的并发关闭和强制清理后的真实资源状态仍需 instrumentation/真机验收。
-- MediaStore 隔离行保持 pending；进程重启后必须查询持久隔离索引，不能把 pending 行当正常成品。
+- `CameraCore.close()` 和 `closeAndAwait()` 共享同一异步关闭。录像停止与等待照片回调并行，照片随后排空保存队列。真实设备上的长时关闭和强制清理仍待验收。
+- Android 10 及以上的相册录像由核心创建 pending 行和持有输出 fd，CameraX 只接收 fd。通过验证后由核心发布，隔离行保持 pending。宿主可查询持久隔离索引，录像过程中的进程死亡恢复仍待验证。
 - 真实 SAF fd 计数、授权撤销、无响应 Provider 和 MediaStore 更新故障注入仍需真机执行；两小时模拟器结果见 §2.8，8 小时发布耐久和实体机录像尚未通过。
 - 不新增 `VideoPartialSaved` 来掩盖验证或持久恢复语义；如需该事件，必须单独评估公开 API 兼容性。
 
@@ -89,8 +89,8 @@
 3. `CameraSessionGate` 串行执行 `open/switchLens/updateConfig`；同步 `close()` 立即使当前代次失效，后续挂起操作拒绝执行。每次重绑分配 session generation。
 4. CameraState、绑定返回和手电 Future 校验代次；重绑、失败和关闭移除 CameraState observer。中断后旧代次即使再次 OPEN 也不能直接恢复 READY，必须重绑并重建控制器。
 5. 可恢复中断按 250/500/1000 ms 最多重绑 3 次，宿主主动发起会话操作会取消自动恢复。
-6. `close()` 捕获 provider 局部变量后异步 `unbindAll()`，不再因先置空而跳过解绑。
-7. provider 等待与真实 OPEN 等待使用 `openTimeoutMillis`。**CameraX 同步 `bindToLifecycle` 仍不能被 `withTimeout` 硬取消，本批没有宣称整个 bind 有硬 deadline**；绑定返回后的代次检查会解绑并拒绝迟到结果。
+6. 关闭、重绑和绑定失败清理只解绑核心拥有的 CameraX 用例。
+7. provider 等待与真实 OPEN 等待使用 `openTimeoutMillis`。同步 bind 返回后检查代次，释放过期绑定。调用方取消打开时同样回收当前代次并返回 `IDLE`，允许再次打开。
 
 **本批测试**：新增 `CameraStateMonitorTest` 6 例和 `CameraSessionGateTest` 2 例，复用 `testing/FakeCoreStateSink`，异步测试统一使用共享测试调度器和虚拟时间；`CameraCoreApiContractTest` 覆盖新增错误及其可恢复性。测试证明策略、代次隔离和互斥边界，不证明真实 CameraX 绑定或设备恢复。
 
@@ -108,10 +108,10 @@
 1. 新增 `photo/PhotoSaveQueue.kt`，保存 worker、配额和失败任务随 `CameraCore` 存活，重绑只替换轻量 `PhotoCaptureController`，不再重建 worker 或重新恢复同一 journal。
 2. journal 按存储路径在进程内共享，capture ID 使用进程内认领；另一队列 owner 不能接管仍在保存的相同任务。语义是**至少一次处理 + 持久化去重**，不是仅凭内存锁宣称 exactly-once。
 3. 每次拍摄使用稳定 UUID，完整 ID 写入输出显示名；journal 同时持久化原目的地与 attempts。恢复先通过 `PhotoSink.findExisting()` 核对已发布目标，存在则补清临时文件和 journal，不再次 `store()`。
-4. 私有文件、MediaStore、旧式公共目录和 SAF 均实现目标查询；MediaStore 只接受非 pending 且非空的行，重投前清理同名 stale pending；SAF 清理同名空残片。
-5. 拍摄失败清理临时文件与 journal；保存失败保留证据并继续占用配额，手动重试不绕过上限。最多尝试 3 次，最终失败会发类型化错误并清除任务，避免无限重试和失败队列无界增长。
+4. MediaStore 查找已经发布且非空的照片，重投前清理同名 stale pending。SAF 恢复检查 JPEG 完整性，本地源可用时核对摘要，截断或不匹配的同名残片用有效源重写。
+5. 拍摄失败清理临时文件与 journal。可重试的保存失败保留原文件并占用配额。尝试次数先持久化，目标查询和写入共用 3 次上限。用尽次数仍可对账已经发布的成品，最终失败以类型化错误报告。
 6. 新中间文件和 journal 位于 `noBackupFilesDir/camera-core`；启动时在 IO worker 迁移旧 `filesDir` 记录。孤儿清理先枚举 `.part` 候选，再重新读取 journal，避免把枚举期间新接收且已记账的照片误删；只删除仍不被有效记录引用的文件。
-7. 新增公开 `CameraCore.closeAndAwait(timeoutMillis)`，统一等待录像 Finalize 与照片 draining；同步 `close()` 仍非阻塞。当前实现按同一总预算先等已接受拍照的传感器回调，再等保存队列和录像 Finalize（见 §2.8）。超时返回 `false`、强制关闭 worker 并保留未完成任务供后续恢复；调用方取消不会取消共享关闭操作。
+7. 关闭在同一个预算内等待录像 Finalize 和照片 draining，照片先等传感器回调再等保存队列。超时返回 `false`，强制关闭 worker，并保留未完成拍照任务供后续恢复。取消等待时，共享关闭继续执行。
 
 **本批测试**：`PhotoSaveQueueTest` 10 例覆盖跨 owner 去重、发布后 journal 未清理的恢复窗口、重试上限、失败配额、孤儿清理及目录枚举期间新拍照的竞态、有序关闭、超时接管、拍摄失败和旧目录迁移；`PendingPhotoJournalTest` 增至 6 例并覆盖目的地/attempts 持久化，`CameraCoreApiContractTest` 增至 11 例，覆盖统一关闭及 `PhotoSink.findExisting` 的默认方法兼容性。
 
@@ -191,7 +191,7 @@
 
 此前日期小节保留当时的审计和验证记录，当前状态以本节及 §7 为准。
 
-- **拍照重绑/关闭**：`PhotoCaptureGateway` 隔离 CameraX 快门；`PhotoCaptureController` 跟踪已接受但未回调的传感器请求。重绑在 `unbindAll()` 前等待这些回调，有序关闭在一个总预算内依次等待传感器、保存队列和录像 Finalize。新增 4 个 JVM 回归和 1 个真实拍照后有序关闭设备场景。
+- **拍照重绑/关闭**：`PhotoCaptureGateway` 隔离 CameraX 快门，`PhotoCaptureController` 跟踪已接受但未回调的传感器请求。重绑等这些回调后解绑核心用例。关闭共用总预算，录像 Finalize 与照片传感器等待和保存排空并行。
 - **会话状态竞态**：设备测试发现复用的 `CameraInfo` 会重放上一代 `OPEN/CLOSED`。现在在本轮绑定前安装 observer，读取当前状态源，并在状态流离开 `OPEN` 前拒绝缓存 `OPEN`；真实打开后的无错误 `CLOSED` 仍按断开处理。任何状态类型携带的 `StateError` 都先进入中断映射，避免 CameraX 以 `OPENING + ERROR_CAMERA_IN_USE` 报告重开失败时吞掉抢占。`CameraStateMonitorTest` 增至 8 例，覆盖缓存状态重放和 `OPENING` 携带错误的回归。
 - **真实会话验收（2026-11-17）**：新增 `P0SessionDeviceTest` 3 例。并发 `open/switchLens/open` 全部成功且最终回到后置 READY；打开中同步 `close()` 未阻塞主线程，在途 `open` 返回 `SessionClosed`，后续打开也被拒绝，状态保持 CLOSED；录像中修改码率要求重绑，返回 `InvalidState`，停止后的视频仍可播放。定向 XML 为 3 个测试、0 失败、0 跳过。
 - **完整本地验证（2026-11-23）**：153 个 JVM 单测通过（0 失败、0 错误、0 跳过），lint 0 error、16 warning，`assembleDebug` / `assembleRelease` 通过。
@@ -210,6 +210,8 @@
 这些结果覆盖模拟器正常 CameraX 绑定、存储路径、私有文件／MediaStore／独立测试 Provider 的 SAF 照片已发布未清账时的进程死亡恢复、独立进程测试 Provider 的打开拒绝/无响应超时和迟到 fd 回收，以及同进程 Camera2 竞争客户端导致的 `InUse` 中断与释放后恢复；不覆盖厂商 3A、系统 SAF 持久授权真实撤销、满盘、存储拔出、MediaStore 发布更新失败、真实传感器拍摄或录像中的进程死亡、真实断电、跨应用/实体机相机抢占或实体机性能。两小时仅完成上述模拟器验证，8 小时耐久及实体机发布验收仍未通过。
 
 ---
+
+**六项稳定性修复复验（2026-11-24）**。修复前，照片查询重试的定向 JVM 用例和 5 项新增设备用例均复现故障。修复后，156 项 JVM 单测通过，Lint 为 0 错误、16 条警告，Debug、Release 和设备测试 APK 构建通过。独立 API 36 模拟器短时套件通过 19 项，默认跳过显式耐久用例。单独运行 65 秒录像耐久，3 段均通过轨道检查，活跃 fd 为 189、195、182，关闭后为 111，打开后为 107。本轮实体机和 2/8 小时耐久仍待验收。
 
 ## 3. P1：性能基线与明确开销治理
 
@@ -293,7 +295,7 @@ Gallery 当前先写临时文件，再复制到 MediaStore：`camera-core/src/ma
 | Extension OFF 短路 | OFF 路径确实产生扩展初始化调用 | 低风险，可优先；不得改变非 OFF 语义 |
 | 静态能力缓存 | tracing 显示重复读取占明显耗时 | 需要明确 key 和失效边界 |
 | `warmUp()` | 总应用冷启动到相机首帧确实改善 | 可能只是把成本提前到 Application 启动 |
-| 同相机减少 `unbindAll()` | CameraX 生命周期测试通过且重绑确实更快 | 旧资源未释放、旧回调串入新会话 |
+| 减少同相机重绑开销 | CameraX 生命周期测试通过且重绑确实更快 | 旧资源未释放、旧回调串入新会话 |
 | MediaStore 直写 | 双写是主要瓶颈且恢复测试等价 | pending、重复发布和崩溃恢复复杂化 |
 | vsync 变焦 | 当前 ticker 被证明影响跟手性 | 不能增加硬件请求积压 |
 | SessionConfig 预检 | 能减少失败 bind 且最终配置一致 | 不能只查询单项能力代替完整组合 |
@@ -479,7 +481,7 @@ Gallery 当前先写临时文件，再复制到 MediaStore：`camera-core/src/ma
 - 同时建设运动、高分辨率等多套画质档。
 - MTF/SNR 等实验室画质体系。
 - 默认持久化 outbox 和完整质量元数据平台。
-- 未经 tracing 证明收益的 MediaStore 直写、warmUp、去除 unbindAll。
+- 未经 tracing 证明收益的照片 MediaStore 直写、warmUp、同相机重绑提速实验。
 - HEVC、HDR/UltraHDR、物理多摄和严格无缝分段。
 - 以 JPEG 100、最高像素、最高码率作为统一优化方向。
 - 重写整套 Camera2 管线或引入大型 DI/监控框架。

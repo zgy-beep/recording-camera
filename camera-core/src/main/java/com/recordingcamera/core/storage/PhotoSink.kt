@@ -54,13 +54,16 @@ internal class SinkPhotoSaveStore(private val context: Context) : PhotoSaveStore
     override suspend fun findExisting(
         entry: PendingPhotoJournal.Entry,
         destination: MediaDestination,
-    ): StoredPhoto? = PhotoSinks.create(context, destination)
-        .findExisting(
-            displayName = entry.displayName,
-            lens = CameraLens.values().firstOrNull { it.name == entry.lensName } ?: CameraLens.BACK,
-            capturedAtMillis = entry.capturedAtMillis,
-        )
-        ?.toStoredPhoto()
+    ): StoredPhoto? {
+        val sink = PhotoSinks.create(context, destination)
+        val lens = CameraLens.values().firstOrNull { it.name == entry.lensName } ?: CameraLens.BACK
+        val existing = if (sink is DocumentTreePhotoSink) {
+            sink.findExisting(entry.displayName, lens, entry.capturedAtMillis, File(entry.temporaryPath))
+        } else {
+            sink.findExisting(entry.displayName, lens, entry.capturedAtMillis)
+        }
+        return existing?.toStoredPhoto()
+    }
 
     override suspend fun store(
         entry: PendingPhotoJournal.Entry,

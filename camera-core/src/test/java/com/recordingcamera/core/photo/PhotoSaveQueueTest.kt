@@ -60,7 +60,7 @@ class PhotoSaveQueueTest {
     @Test
     fun `published output is deduplicated when journal cleanup was interrupted`() = runTest {
         val fixture = Fixture(this)
-        val entry = entry("published-before-journal-cleanup")
+        val entry = entry("published-before-journal-cleanup").copy(attempts = 3)
         fixture.journal.record(entry)
         File(entry.temporaryPath).writeBytes(ByteArray(4))
         fixture.store.published[entry.displayName] = storedPhoto(entry.displayName, 4L)
@@ -103,6 +103,32 @@ class PhotoSaveQueueTest {
         assertFalse(capture.file.exists())
         assertEquals(3, fixture.events.filterIsInstance<PhotoSaveQueue.Event.Failed>().size)
         fixture.queue.closeAndAwait(1_000L)
+    }
+
+    @Test
+    fun `lookup failures consume the persistent attempt limit`() = runTest {
+        val fixture = Fixture(this)
+        fixture.store.lookupFailure = IOException("provider rejected the lookup")
+        val capture = fixture.queue.beginCapture(MediaDestination.AppPrivate, CameraLens.BACK, 1L).getOrThrow()
+        capture.file.writeBytes(ByteArray(4))
+        try {
+            fixture.queue.start()
+            fixture.queue.onCaptured(capture)
+            advanceUntilIdle()
+            assertEquals(1, fixture.journal.load().single().attempts)
+
+            repeat(2) {
+                assertEquals(1, fixture.queue.retryFailedSaves())
+                advanceUntilIdle()
+            }
+            assertEquals(0, fixture.queue.retryFailedSaves())
+            assertEquals(0, fixture.store.storeCalls)
+            assertEquals(3, fixture.events.filterIsInstance<PhotoSaveQueue.Event.Failed>().size)
+            assertTrue(fixture.journal.load().isEmpty())
+            assertEquals(0, fixture.queue.inFlight)
+        } finally {
+            fixture.queue.closeAndAwait(1_000L)
+        }
     }
 
     @Test
@@ -321,12 +347,16 @@ class PhotoSaveQueueTest {
         val published = mutableMapOf<String, StoredPhoto>()
         var storeCalls = 0
         var failure: IOException? = null
+        var lookupFailure: IOException? = null
         var gate: CompletableDeferred<Unit>? = null
 
         override suspend fun findExisting(
             entry: PendingPhotoJournal.Entry,
             destination: MediaDestination,
-        ): StoredPhoto? = published[entry.displayName]
+        ): StoredPhoto? {
+            lookupFailure?.let { throw it }
+            return published[entry.displayName]
+        }
 
         override suspend fun store(
             entry: PendingPhotoJournal.Entry,

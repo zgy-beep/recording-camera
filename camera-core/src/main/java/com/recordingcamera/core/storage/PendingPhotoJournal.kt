@@ -50,8 +50,8 @@ internal class PendingPhotoJournal(internal val file: File) {
 
     fun record(entry: Entry) = synchronized(lock) {
         ensureLoaded()
-        entries[entry.id] = entry
         append(format(entry))
+        entries[entry.id] = entry
     }
 
     fun markSaving(id: String) = synchronized(lock) {
@@ -59,15 +59,16 @@ internal class PendingPhotoJournal(internal val file: File) {
         val current = entries[id] ?: return
         if (current.stage == Stage.SAVING) return
         val updated = current.copy(stage = Stage.SAVING)
-        entries[id] = updated
         append(format(updated))
+        entries[id] = updated
     }
 
     fun remove(id: String) = synchronized(lock) {
         ensureLoaded()
-        if (entries.remove(id) == null) return
-        tombstones++
+        if (id !in entries) return
         append("$TOMBSTONE\t$id")
+        entries.remove(id)
+        tombstones++
         if (tombstones > entries.size + COMPACTION_SLACK) compact()
     }
 

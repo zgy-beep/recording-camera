@@ -202,7 +202,9 @@ internal class PhotoSaveQueue(
         }
         var accepted = 0
         retryable.forEach { task ->
-            if (PhotoSaveOwnership.tryClaim(task.entry.id) && enqueue(task)) accepted++
+            if (PhotoSaveOwnership.tryClaim(task.entry.id)) {
+                if (enqueue(task)) accepted++ else PhotoSaveOwnership.release(task.entry.id)
+            }
         }
         return accepted
     }
@@ -275,8 +277,18 @@ internal class PhotoSaveQueue(
     }
 
     private suspend fun persist(task: SaveTask) {
+        val limit = maxSaveAttempts.coerceAtLeast(1)
         try {
             val destination = task.entry.destination ?: legacyDestination()
+            val exhausted = task.entry.attempts >= limit
+            if (!exhausted) {
+                val attempt = task.entry.copy(
+                    stage = PendingPhotoJournal.Stage.SAVING,
+                    attempts = task.entry.attempts + 1,
+                )
+                journal.record(attempt)
+                task.entry = attempt
+            }
             storage.findExisting(task.entry, destination)?.let { existing ->
                 completeSaved(task, existing)
                 return
@@ -287,42 +299,44 @@ internal class PhotoSaveQueue(
                 completeTask(task)
                 return
             }
-            if (task.entry.attempts >= maxSaveAttempts.coerceAtLeast(1)) {
+            if (exhausted) {
                 val error = CameraError.StorageFailed(
                     task.entry.displayName,
                     IOException("maximum save attempts reached"),
                 )
-                task.file.delete()
-                journal.remove(task.entry.id)
-                completeTask(task)
-                emit(Event.Failed(task.entry.displayName, error))
+                completeFailed(task, error)
                 return
             }
 
-            task.entry = task.entry.copy(
-                stage = PendingPhotoJournal.Stage.SAVING,
-                attempts = task.entry.attempts + 1,
-            )
-            journal.record(task.entry)
             val stored = storage.store(task.entry, task.file, destination)
             completeSaved(task, stored)
         } catch (cancellation: CancellationException) {
             completeTask(task)
             throw cancellation
         } catch (error: Throwable) {
-            queuedCount.decrementAndGet()
             val cameraError = error as? CameraError
                 ?: CameraError.StorageFailed(task.entry.displayName, error)
-            if (task.entry.attempts >= maxSaveAttempts.coerceAtLeast(1)) {
-                task.file.delete()
-                journal.remove(task.entry.id)
-                completeTask(task, decrementQueued = false)
-                emit(Event.Failed(task.entry.displayName, cameraError))
+            if (task.entry.attempts >= limit) {
+                completeFailed(task, cameraError)
             } else {
-                PhotoSaveOwnership.release(task.entry.id)
+                queuedCount.decrementAndGet()
                 recordFailure(task, cameraError, notify = true)
             }
         }
+    }
+
+    private fun completeFailed(task: SaveTask, error: CameraError) {
+        try {
+            journal.remove(task.entry.id)
+        } catch (cleanupError: IOException) {
+            error.addSuppressed(cleanupError)
+            queuedCount.decrementAndGet()
+            recordFailure(task, error, notify = true)
+            return
+        }
+        task.file.delete()
+        completeTask(task)
+        emit(Event.Failed(task.entry.displayName, error))
     }
 
     private fun completeSaved(task: SaveTask, photo: StoredPhoto) {
@@ -340,8 +354,8 @@ internal class PhotoSaveQueue(
         )
     }
 
-    private fun completeTask(task: SaveTask, decrementQueued: Boolean = true) {
-        if (decrementQueued) queuedCount.decrementAndGet()
+    private fun completeTask(task: SaveTask) {
+        queuedCount.decrementAndGet()
         synchronized(failedLock) { failedTasks.remove(task.entry.id) }
         PhotoSaveOwnership.release(task.entry.id)
         budget.release(task.bytes)

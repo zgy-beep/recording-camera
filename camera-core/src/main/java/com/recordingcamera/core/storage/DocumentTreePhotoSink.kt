@@ -11,6 +11,10 @@ import com.recordingcamera.core.MediaDestination
 import com.recordingcamera.core.SavedPhoto
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.io.RandomAccessFile
+import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -34,15 +38,19 @@ internal class DocumentTreePhotoSink(
     ): SavedPhoto = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val (width, height) = MediaProbe.imageSize(source)
+        if (width <= 0 || height <= 0 || !hasJpegMarkers(source)) {
+            throw CameraError.StorageFailed(displayName, IOException("incomplete JPEG source"))
+        }
         val folder = findOrCreateFolder(resolver)
         val folderId = DocumentsContract.getDocumentId(folder)
         findChild(resolver, destination.treeUri, folderId, displayName, isDirectory = false)?.let { existing ->
-            val size = sourceLength(resolver, existing)
-            if (size != 0L) {
+            val size = verifiedSize(resolver, existing, source)
+            if (size != null) {
+                source.delete()
                 return@withContext SavedPhoto(
                     uri = existing,
                     displayName = displayName,
-                    sizeBytes = size.coerceAtLeast(0L),
+                    sizeBytes = size,
                     width = width,
                     height = height,
                     capturedAtMillis = capturedAtMillis,
@@ -56,20 +64,21 @@ internal class DocumentTreePhotoSink(
         val fileUri = DocumentsContract.createDocument(resolver, folder, MIME_TYPE, displayName)
             ?: throw CameraError.StorageFailed(displayName, IOException("createDocument returned null"))
 
-        try {
+        val size = try {
             resolver.openOutputStream(fileUri, "w")?.use { output ->
                 source.inputStream().use { input -> input.copyTo(output, DEFAULT_BUFFER_SIZE) }
             } ?: throw IOException("could not open $fileUri for writing")
-            source.delete()
         } catch (error: Throwable) {
             runCatching { DocumentsContract.deleteDocument(resolver, fileUri) }
+            if (error is CancellationException) throw error
             throw CameraError.StorageFailed(displayName, error)
         }
+        source.delete()
 
         SavedPhoto(
             uri = fileUri,
             displayName = displayName,
-            sizeBytes = sourceLength(resolver, fileUri),
+            sizeBytes = size,
             width = width,
             height = height,
             capturedAtMillis = capturedAtMillis,
@@ -81,6 +90,13 @@ internal class DocumentTreePhotoSink(
         displayName: String,
         lens: CameraLens,
         capturedAtMillis: Long,
+    ): SavedPhoto? = findExisting(displayName, lens, capturedAtMillis, source = null)
+
+    internal suspend fun findExisting(
+        displayName: String,
+        lens: CameraLens,
+        capturedAtMillis: Long,
+        source: File?,
     ): SavedPhoto? = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val treeUri = destination.treeUri
@@ -90,13 +106,13 @@ internal class DocumentTreePhotoSink(
         val folderId = DocumentsContract.getDocumentId(folder)
         val uri = findChild(resolver, treeUri, folderId, displayName, isDirectory = false)
             ?: return@withContext null
-        val size = sourceLength(resolver, uri)
-        if (size == 0L) return@withContext null
+        val size = verifiedSize(resolver, uri, source) ?: return@withContext null
         val (width, height) = imageSize(resolver, uri)
+        if (width == 0 || height == 0) return@withContext null
         SavedPhoto(
             uri = uri,
             displayName = displayName,
-            sizeBytes = size.coerceAtLeast(0L),
+            sizeBytes = size,
             width = width,
             height = height,
             capturedAtMillis = capturedAtMillis,
@@ -109,13 +125,49 @@ internal class DocumentTreePhotoSink(
         Unit
     }
 
-    private fun sourceLength(resolver: ContentResolver, uri: Uri): Long =
-        runCatching { resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L }
-            .getOrDefault(0L)
+    private fun verifiedSize(resolver: ContentResolver, uri: Uri, source: File?): Long? {
+        // A SAF document is visible from createDocument onward, even if only its JPEG header was written.
+        val actual = openImage(resolver, uri).use(::fingerprint) ?: return null
+        val expected = source?.takeIf { it.isFile && it.length() > 0 }?.inputStream()?.use(::fingerprint)
+        if (expected != null && (actual.size != expected.size || !actual.hash.contentEquals(expected.hash))) {
+            return null
+        }
+        return actual.size
+    }
+
+    private data class JpegFingerprint(val size: Long, val hash: ByteArray)
+
+    private fun fingerprint(input: InputStream): JpegFingerprint? {
+        val stream = input.buffered()
+        if (stream.read() != 0xff || stream.read() != 0xd8) return null
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var size = 2L
+        var previous = 0xff
+        var last = 0xd8
+        while (true) {
+            val count = stream.read(buffer)
+            if (count < 0) break
+            digest.update(buffer, 0, count)
+            size += count
+            previous = if (count == 1) last else buffer[count - 2].toInt() and 0xff
+            last = buffer[count - 1].toInt() and 0xff
+        }
+        return if (previous == 0xff && last == 0xd9) JpegFingerprint(size, digest.digest()) else null
+    }
+
+    private fun openImage(resolver: ContentResolver, uri: Uri): InputStream =
+        resolver.openInputStream(uri) ?: throw IOException("could not open $uri for reading")
+
+    private fun hasJpegMarkers(source: File): Boolean = RandomAccessFile(source, "r").use { file ->
+        if (file.length() < 4L || file.readUnsignedShort() != 0xffd8) return false
+        file.seek(file.length() - 2)
+        file.readUnsignedShort() == 0xffd9
+    }
 
     private fun imageSize(resolver: ContentResolver, uri: Uri): Pair<Int, Int> {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { input ->
+        openImage(resolver, uri).use { input ->
             BitmapFactory.decodeStream(input, null, options)
         }
         return options.outWidth.coerceAtLeast(0) to options.outHeight.coerceAtLeast(0)
@@ -169,7 +221,7 @@ internal class DocumentTreePhotoSink(
                     )
                 }
             }
-        }
+        } ?: throw IOException("could not query $childrenUri")
         return null
     }
 

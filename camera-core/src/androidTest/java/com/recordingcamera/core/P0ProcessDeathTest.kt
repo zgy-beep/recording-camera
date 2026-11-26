@@ -6,6 +6,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
@@ -16,6 +17,7 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.Process
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
@@ -23,12 +25,17 @@ import androidx.test.rule.GrantPermissionRule
 import com.recordingcamera.core.storage.PendingPhotoJournal
 import com.recordingcamera.core.storage.pendingCaptureDirectory
 import java.io.File
+import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -55,6 +62,54 @@ class P0ProcessDeathTest {
     @Test
     fun publishedDocumentTreePhotoIsRecoveredOnceAfterRealProcessDeath() =
         verifyRecovery(P0ProcessDeathProtocol.DESTINATION_DOCUMENT_TREE)
+
+    @Test
+    fun recoveryReplacesTruncatedSafPhotoWithCompleteJournalSource() = runBlocking {
+        val context = targetContext()
+        assumeTrue(CameraCore.isSupported(context, CameraLens.BACK))
+        documentProviderCall(context, P0DocumentsProvider.METHOD_RESET)
+        val resolver = context.contentResolver
+        val tree = P0DocumentsProvider.treeUri()
+        val root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        val id = UUID.randomUUID().toString()
+        val name = "p0-$id.jpg"
+        val folderName = "p0-$id"
+        val folder = requireNotNull(DocumentsContract.createDocument(
+            resolver, root, DocumentsContract.Document.MIME_TYPE_DIR, folderName,
+        ))
+        val truncated = requireNotNull(DocumentsContract.createDocument(resolver, folder, "image/jpeg", name))
+        val source = File(pendingCaptureDirectory(context).apply { mkdirs() }, "$name.part")
+        val bitmap = Bitmap.createBitmap(16, 12, Bitmap.Config.ARGB_8888)
+        try {
+            source.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it)) }
+        } finally {
+            bitmap.recycle()
+        }
+        val original = source.readBytes()
+        requireNotNull(resolver.openOutputStream(truncated)).use { it.write(original, 0, original.size - 2) }
+        val journal = PendingPhotoJournal.create(context)
+        journal.record(PendingPhotoJournal.Entry(
+            id, source.absolutePath, name, System.currentTimeMillis(), CameraLens.BACK.name,
+            PendingPhotoJournal.Stage.SAVING, MediaDestination.DocumentTree(tree, folderName), attempts = 1,
+        ))
+        val core = CameraCore(context)
+        try {
+            val result = async(start = CoroutineStart.UNDISPATCHED) {
+                core.events.first { it is CameraCoreEvent.RecoveredPhoto && it.photo.displayName == name }
+            }
+            core.openForDeviceTest(deviceConfig())
+            val photo = (withTimeout(15_000L) { result.await() } as CameraCoreEvent.RecoveredPhoto).photo
+            assertEquals(original.size.toLong(), photo.sizeBytes)
+            assertArrayEquals(original, requireNotNull(resolver.openInputStream(photo.uri)).use { it.readBytes() })
+            assertFalse(source.exists())
+            assertFalse(freshJournal(context).load().any { it.id == id })
+        } finally {
+            core.closeAndAwait(15_000L)
+            journal.remove(id)
+            source.delete()
+            documentProviderCall(context, P0DocumentsProvider.METHOD_RESET)
+        }
+    }
 
     private fun verifyRecovery(destination: String) = runBlocking {
         val context = targetContext()

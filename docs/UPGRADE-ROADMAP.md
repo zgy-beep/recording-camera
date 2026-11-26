@@ -21,7 +21,7 @@
 | 指标 / 场景 | 初始审计（未实测估算或旧行为） | 目标 | 主要来源 |
 |---|---|---|---|
 | `open()` → `READY` p50（冷启） | 575–1770 ms | 100–300 ms | 预热 + 扩展惰性化 + 能力缓存（B1/B2/B4） |
-| `open()` → `READY` p50（切镜头/重绑） | 375–1330 ms | 50–200 ms | 去掉 `unbindAll`（B3） |
+| `open()` → `READY` p50（切镜头/重绑） | 待实测 | 50–200 ms | 同相机重绑成本（B3） |
 | 快门 → 有视觉反馈 p95 | 500–2000 ms | ≤150 ms | postview + MediaStore 直写 + journal 移出主线程（B7/B8/B9） |
 | 连续录像 2 h | 进程被杀/断电后 MP4 可能不可播 | 可播（或可恢复） | CameraX 1.6 Media3 muxer（C1） |
 | 被其他 App 抢占相机 | 原实现永久卡在 `READY`；当前已有 `INTERRUPTED` 和有限恢复，真机待验收 | 可观测中断 + 有限恢复 | `CameraState` 观测（A1） |
@@ -222,10 +222,10 @@
 - **改法**：宿主 `Application` 实现 `CameraXConfig.Provider`，配 `setAvailableCamerasLimiter(CameraSelector.DEFAULT_BACK_CAMERA)`（本库只用前/后摄；忽略无关摄像头可显著降低首次枚举成本）+ `setMinimumLoggingLevel`；提供 `CameraCore.warmUp(context)`（`Dispatchers.Default` 里 `ProcessCameraProvider.getInstance` + `availableCameraInfos`），建议宿主在 `onCreate` 调。
 - **验收**：冷启 `open()` p50 下降 ≥50%；`warmUp` 之后首次 `open()` 无 provider 初始化打点。
 
-### B3 重绑不要 `unbindAll()` —— 每次 +150–400 ms
+### B3 降低同相机重绑成本
 
-- **证据**：`CameraCore.kt:144` 先 `unbindAll()` 再 bind；`unbindAll` 会让 CameraX 关闭 camera device，于是每次切镜头/改配置都多付一次 open + 一次 3A 收敛。
-- **改法**：同一 selector + 同一 use case 集合 → 直接 `bindToLifecycle` 覆盖（CameraX 支持替换，不关设备）；确需清场用 `provider.unbind(preview, imageCapture, …)`。
+- **现状**：`CameraCore` 和 `CameraBinder` 已改为只解绑核心拥有的用例，避免影响同进程宿主绑定。性能收益待同设备前后对照。
+- **后续实验**：对同一个 selector、仅配置发生变化的重绑，测量必要解绑和重新绑定的成本，并检验能否复用设备会话。
 - **验收**：`switchLens` p95 ≤200 ms；切镜头后首帧不黑屏。
 
 ### B4 能力读取进程级缓存 + 移出主线程

@@ -7,7 +7,6 @@ import android.net.Uri
 import android.os.Build
 import androidx.camera.video.FileDescriptorOutputOptions
 import androidx.camera.video.FileOutputOptions
-import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.OutputOptions
 import androidx.camera.video.PendingRecording
 import androidx.camera.video.Recorder
@@ -77,7 +76,6 @@ internal class CameraXVideoRecordingGateway(
     }
 
     private fun prepare(options: OutputOptions): PendingRecording? = when {
-        options is MediaStoreOutputOptions -> videoCapture.output.prepareRecording(context, options)
         options is FileDescriptorOutputOptions && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ->
             videoCapture.output.prepareRecording(context, options)
         options is FileOutputOptions -> videoCapture.output.prepareRecording(context, options)

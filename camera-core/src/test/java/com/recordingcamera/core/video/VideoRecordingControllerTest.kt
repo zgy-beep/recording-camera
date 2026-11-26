@@ -13,6 +13,7 @@ import com.recordingcamera.core.VideoState
 import com.recordingcamera.core.storage.QuarantinedVideoLocation
 import com.recordingcamera.core.testing.FakeCoreStateSink
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -216,6 +217,23 @@ class VideoRecordingControllerTest {
     }
 
     @Test
+    fun `stop rolls back an allocation delivered before its coroutine resumes`() = runTest {
+        val callbacks = ArrayDeque<Runnable>()
+        val fixture = Fixture(this, mainExecutor = Executor { callbacks.addLast(it) })
+
+        fixture.controller.start().getOrThrow()
+        runCurrent()
+        callbacks.removeFirst().run()
+        fixture.controller.stop()
+        advanceUntilIdle()
+
+        assertFalse(fixture.controller.isActive)
+        assertEquals(0, fixture.gateway.startCount)
+        assertEquals(1, fixture.outputs.single().finalizeCount)
+        assertEquals(false, fixture.outputs.single().lastFinalizeSuccess)
+    }
+
+    @Test
     fun `an allocation timeout is observable and a late output is rolled back`() = runTest {
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -227,9 +245,13 @@ class VideoRecordingControllerTest {
             allocationExecutor = executor,
             allocationTimeoutMillis = 50,
             allocator = { _, _ ->
-                started.countDown()
-                if (!release.await(5, TimeUnit.SECONDS)) throw AssertionError("test provider was not released")
-                lateOutput
+                if (started.count == 0L) {
+                    FakeOutput()
+                } else {
+                    started.countDown()
+                    if (!release.await(5, TimeUnit.SECONDS)) throw AssertionError("test provider was not released")
+                    lateOutput
+                }
             },
         )
         try {
@@ -247,14 +269,33 @@ class VideoRecordingControllerTest {
             assertEquals(false, lateOutput.lastFinalizeSuccess)
             assertEquals(0, fixture.gateway.startCount)
 
-            fixture.start()
+            fixture.controller.start().getOrThrow()
+            executor.submit {}.get(1, TimeUnit.SECONDS)
+            runCurrent()
             assertTrue(fixture.controller.isActive)
+            assertEquals(1, fixture.gateway.startCount)
             fixture.controller.close()
             advanceUntilIdle()
         } finally {
             release.countDown()
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun `failed publication quarantines validated output and reports failure`() = runTest {
+        val output = FakeOutput(publishFailure = IOException("MediaStore update failed"))
+        val quarantined = mutableListOf<Pair<QuarantinedVideoLocation, MediaDestination>>()
+        val fixture = Fixture(this, quarantined = quarantined, allocator = { _, _ -> output })
+
+        fixture.start()
+        fixture.gateway.current().emit(VideoRecordingEvent.Finalize())
+        advanceUntilIdle()
+
+        assertEquals(1, output.quarantineCount)
+        assertEquals(output.displayName, quarantined.single().first.displayName)
+        assertTrue(fixture.sink.events.single() is CameraCoreEvent.VideoFailed)
+        assertFalse(fixture.controller.isActive)
     }
 
     @Test
@@ -373,6 +414,7 @@ class VideoRecordingControllerTest {
 
     private class FakeOutput(
         private val finalized: CountDownLatch? = null,
+        private val publishFailure: IOException? = null,
     ) : AllocatedVideoOutput() {
         override val options: OutputOptions = FileOutputOptions.Builder(File("fake.mp4")).build()
         override val displayName: String = "fake.mp4"
@@ -385,6 +427,7 @@ class VideoRecordingControllerTest {
             finalizeCount++
             lastFinalizeSuccess = success
             finalized?.countDown()
+            if (success) publishFailure?.let { throw it }
         }
 
         override fun quarantine(resolvedUri: Uri?): QuarantinedVideoLocation {

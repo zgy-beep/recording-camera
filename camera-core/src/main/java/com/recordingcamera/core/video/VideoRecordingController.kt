@@ -123,31 +123,26 @@ internal class VideoRecordingController(
             result.getOrNull()?.let { discardAllocatedOutput(it, current.destination) }
             return
         }
+        current.output = result.getOrNull()
         current.allocation.complete(result)
     }
 
     private suspend fun prepare(current: ActiveRecording, gateway: VideoRecordingGateway, config: VideoConfig) {
         val result = withTimeoutOrNull(allocationTimeoutMillis) { current.allocation.await() }
         if (result == null) {
-            if (current.allocationHandled.compareAndSet(false, true)) {
-                finish(
-                    current,
-                    event = null,
-                    forcedError = CameraError.Timeout("allocate video output", allocationTimeoutMillis),
-                    notify = true,
-                )
-            }
+            finish(
+                current,
+                event = null,
+                forcedError = CameraError.Timeout("allocate video output", allocationTimeoutMillis),
+                notify = true,
+            )
             return
         }
         val allocated = result.getOrElse { error ->
             finish(current, event = null, forcedError = storageError(current.displayName, error), notify = true)
             return
         }
-        if (closed || synchronized(lock) { active !== current }) {
-            discardAllocatedOutput(allocated, current.destination)
-            return
-        }
-        current.output = allocated
+        if (closed || synchronized(lock) { active !== current || current.finishStarted }) return
         val handle = try {
             gateway.start(allocated.options, config.audioEnabled, mainExecutor) { event ->
                 onEvent(current.generation, event)
@@ -397,7 +392,7 @@ internal class VideoRecordingController(
         val output = current.output ?: return OutputResult(error = forcedError)
         if (event == null) {
             if (current.handle == null) {
-                output.finalize(false, null)
+                finalizeOutput(output, current.destination, success = false, resolvedUri = null)
             } else {
                 quarantine(output, current.destination, null)
             }
@@ -408,12 +403,14 @@ internal class VideoRecordingController(
         if (event.errorCode == VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA ||
             event.errorCode == VideoRecordEvent.Finalize.ERROR_INVALID_OUTPUT_OPTIONS
         ) {
-            output.finalize(false, event.outputUri)
+            finalizeOutput(output, current.destination, success = false, resolvedUri = event.outputUri)
             return OutputResult(error = eventError)
         }
 
         val playable = try {
             outputValidator(output, event.outputUri)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
         } catch (error: Throwable) {
             quarantine(output, current.destination, event.outputUri)
             return OutputResult(error = storageError(output.displayName, error))
@@ -427,7 +424,7 @@ internal class VideoRecordingController(
             )
         }
 
-        output.finalize(true, event.outputUri)
+        finalizeOutput(output, current.destination, success = true, resolvedUri = event.outputUri)
         val finalUri = output.expectedUri ?: event.outputUri
         val saved = finalUri?.let { uri ->
             SavedVideo(
@@ -450,6 +447,22 @@ internal class VideoRecordingController(
         )
     }
 
+    private fun finalizeOutput(
+        output: AllocatedVideoOutput,
+        destination: MediaDestination,
+        success: Boolean,
+        resolvedUri: Uri?,
+    ) {
+        try {
+            output.finalize(success, resolvedUri)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: Throwable) {
+            runCatching { quarantine(output, destination, resolvedUri) }.exceptionOrNull()?.let(error::addSuppressed)
+            throw error
+        }
+    }
+
     private fun quarantine(output: AllocatedVideoOutput, destination: MediaDestination, resolvedUri: Uri?) {
         try {
             val location = output.quarantine(resolvedUri)
@@ -457,7 +470,7 @@ internal class VideoRecordingController(
         } catch (error: Throwable) {
             val location = QuarantinedVideoLocation(
                 output.displayName,
-                resolvedUri ?: output.expectedUri,
+                output.expectedUri ?: resolvedUri?.takeUnless { it == Uri.EMPTY },
                 when (output) {
                     is AppPrivateOutput -> output.file
                     is LegacyGalleryOutput -> output.file

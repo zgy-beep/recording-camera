@@ -18,7 +18,6 @@ import androidx.camera.core.CameraInfo
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileDescriptorOutputOptions
 import androidx.camera.video.FileOutputOptions
-import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.OutputOptions
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
@@ -174,7 +173,7 @@ internal object VideoOutputFactory {
 
             is MediaDestination.Gallery -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 StorageErrorPolicy.prepareMediaStore(displayName)
-                MediaStoreOutput(context, displayName, destination.normalizedRelativePath())
+                MediaStoreOutput.create(context.contentResolver, displayName, destination.normalizedRelativePath())
             } else {
                 LegacyGalleryOutput(
                     context,
@@ -270,36 +269,27 @@ private fun quarantineFile(file: File, displayName: String): QuarantinedVideoLoc
     return QuarantinedVideoLocation(displayName, fileUri(target), target)
 }
 
-internal class MediaStoreOutput(
-    private val context: Context,
+internal class MediaStoreOutput private constructor(
+    private val resolver: ContentResolver,
     override val displayName: String,
-    relativePath: String,
+    override val expectedUri: Uri,
+    private val descriptor: ParcelFileDescriptor,
 ) : AllocatedVideoOutput() {
 
-    override val options: OutputOptions = MediaStoreOutputOptions.Builder(
-        context.contentResolver,
-        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-    ).setContentValues(
-        ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
-            put(MediaStore.Video.Media.MIME_TYPE, MIME_TYPE)
-            put(MediaStore.Video.Media.RELATIVE_PATH, relativePath)
-            put(MediaStore.Video.Media.DATE_TAKEN, System.currentTimeMillis())
-            // Hidden from other apps until the finaliser says the file is complete.
-            put(MediaStore.Video.Media.IS_PENDING, 1)
-        },
-    ).build()
-
-    override val expectedUri: Uri? = null
+    override val options: OutputOptions = FileDescriptorOutputOptions.Builder(descriptor).build()
 
     override fun finalize(success: Boolean, resolvedUri: Uri?) {
-        val uri = resolvedUri ?: return
         if (!success) {
-            context.contentResolver.delete(uri, null, null)
+            try {
+                descriptor.close()
+            } finally {
+                resolver.delete(expectedUri, null, null)
+            }
             return
         }
-        val updated = context.contentResolver.update(
-            uri,
+        descriptor.close()
+        val updated = resolver.update(
+            expectedUri,
             ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) },
             null,
             null,
@@ -308,19 +298,40 @@ internal class MediaStoreOutput(
     }
 
     override fun quarantine(resolvedUri: Uri?): QuarantinedVideoLocation {
-        val uri = resolvedUri ?: return QuarantinedVideoLocation(displayName, null, null)
-        val updated = context.contentResolver.update(
-            uri,
+        descriptor.close()
+        val updated = resolver.update(
+            expectedUri,
             ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 1) },
             null,
             null,
         )
         if (updated != 1) throw IOException("could not quarantine $displayName")
-        return QuarantinedVideoLocation(displayName, uri, null)
+        return QuarantinedVideoLocation(displayName, expectedUri, null)
     }
 
-    private companion object {
-        const val MIME_TYPE = "video/mp4"
+    companion object {
+        fun create(resolver: ContentResolver, displayName: String, relativePath: String): MediaStoreOutput {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, relativePath)
+                put(MediaStore.Video.Media.DATE_TAKEN, System.currentTimeMillis())
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            // CameraX receives only the fd, so it cannot clear IS_PENDING before validation.
+            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("could not reserve $displayName")
+            var descriptor: ParcelFileDescriptor? = null
+            try {
+                descriptor = resolver.openFileDescriptor(uri, "rw")
+                    ?: throw IOException("could not open $displayName for writing")
+                return MediaStoreOutput(resolver, displayName, uri, descriptor)
+            } catch (error: Throwable) {
+                runCatching { descriptor?.close() }.exceptionOrNull()?.let(error::addSuppressed)
+                runCatching { resolver.delete(uri, null, null) }.exceptionOrNull()?.let(error::addSuppressed)
+                throw error
+            }
+        }
     }
 }
 
